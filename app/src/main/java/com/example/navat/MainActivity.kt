@@ -44,11 +44,13 @@ import com.example.navat.maps.GoogleMapsLinkExtractor
 import com.example.navat.maps.OsmPlaceSearchClient
 import com.example.navat.maps.PlaceSearchResult
 import com.example.navat.maps.ResolvedDestination
+import com.example.navat.navigation.CallAlertState
 import com.example.navat.navigation.HudRepository
 import com.example.navat.service.NavigationForegroundService
 import com.example.navat.streaming.Esp32UdpTransmitter
 import com.example.navat.streaming.UdpLinkStatus
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.google.android.gms.common.api.ResolvableApiException
 import com.google.android.gms.location.FusedLocationProviderClient
@@ -84,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvSpecsSummary: TextView
     private lateinit var btnPlayPauseRoute: MaterialButton
     private lateinit var btnCycleTurn: MaterialButton
+    private lateinit var btnTestCallAlert: MaterialButton
     private lateinit var sliderCyanThickness: Slider
     private lateinit var sliderMapZoom: Slider
 
@@ -151,6 +154,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingAutoResumeAfterSettings = false
     private var pendingStartLiveNavAfterPermission = false
     private var gpsCancellationSignal: CancellationSignal? = null
+    private var testCallAlertJob: Job? = null
 
     private val udpMetricsDecayTicker = object : Runnable {
         override fun run() {
@@ -283,6 +287,11 @@ class MainActivity : AppCompatActivity() {
                         renderUdpLinkStatus(Esp32UdpTransmitter.getStatus())
                     }
                 }
+                launch {
+                    HudRepository.callState.collect { callAlert ->
+                        dialogPreviewView?.callAlertState = callAlert
+                    }
+                }
             }
         }
     }
@@ -345,6 +354,7 @@ class MainActivity : AppCompatActivity() {
         tvSpecsSummary = findViewById(R.id.tvSpecsSummary)
         btnPlayPauseRoute = findViewById(R.id.btnPlayPauseRoute)
         btnCycleTurn = findViewById(R.id.btnCycleTurn)
+        btnTestCallAlert = findViewById(R.id.btnTestCallAlert)
         sliderCyanThickness = findViewById(R.id.sliderCyanThickness)
         sliderMapZoom = findViewById(R.id.sliderMapZoom)
 
@@ -412,6 +422,10 @@ class MainActivity : AppCompatActivity() {
         btnCycleTurn.setOnClickListener {
             turnCycleIndex = (turnCycleIndex + 1) % turnOrder.size
             applyPreviewPacket(simulator.jumpBeforeTurn(turnOrder[turnCycleIndex]))
+        }
+
+        btnTestCallAlert.setOnClickListener {
+            triggerTestCallAlert5s()
         }
 
         sliderCyanThickness.addOnChangeListener { _, value, _ ->
@@ -634,6 +648,25 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun triggerTestCallAlert5s() {
+        testCallAlertJob?.cancel()
+        HudRepository.callState.value = CallAlertState(
+            isRinging = true,
+            callerLabel = "Rider Buddy"
+        )
+        Esp32UdpTransmitter.sendFrame(currentPreviewPacket)
+        tvTripStatus.text = "Test Call Alert active (5s): Rider Buddy"
+
+        testCallAlertJob = lifecycleScope.launch {
+            delay(5_000L)
+            HudRepository.callState.value = CallAlertState(isRinging = false)
+            Esp32UdpTransmitter.sendFrame(currentPreviewPacket)
+            if (!HudRepository.isNavigating.value) {
+                updateSavedTripUi(activeTripSummary)
+            }
+        }
+    }
+
     private fun requestPermissionsAndStartLiveNav() {
         val missingPermissions = mutableListOf<String>()
         if (!hasLocationPermission()) {
@@ -645,6 +678,16 @@ class MainActivity : AppCompatActivity() {
             PackageManager.PERMISSION_GRANTED
         ) {
             missingPermissions += Manifest.permission.POST_NOTIFICATIONS
+        }
+        val callPermissions = listOf(
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.READ_CONTACTS
+        )
+        for (perm in callPermissions) {
+            if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
+                missingPermissions += perm
+            }
         }
 
         if (missingPermissions.isNotEmpty()) {
@@ -1254,6 +1297,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             currentPreviewPacket
         }
+        dlgPreview.callAlertState = HudRepository.callState.value
 
         val checkedButtonId = when (currentScaleMode) {
             PreviewScaleMode.REAL_SIZE_1X -> R.id.btnDialogModeRealSize
@@ -1281,6 +1325,11 @@ class MainActivity : AppCompatActivity() {
                         if (navigating) {
                             HudRepository.latestPacket.value?.let { dlgPreview.mapPacket = it }
                         }
+                    }
+                }
+                launch {
+                    HudRepository.callState.collect { callAlert ->
+                        dlgPreview.callAlertState = callAlert
                     }
                 }
             }

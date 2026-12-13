@@ -219,7 +219,11 @@ object Esp32UdpTransmitter {
         val addr = resolveAddress(ip) ?: return
 
         val seq = sequenceCounter.getAndIncrement() and 0xFFFF
-        val bytes = UdpMapSerializer.serialize(packet, seq)
+        val bytes = UdpMapSerializer.serialize(
+            packet = packet,
+            sequenceNumber = seq,
+            callState = com.example.navat.navigation.HudRepository.callState.value
+        )
 
         try {
             val datagram = DatagramPacket(bytes, bytes.size, addr, port)

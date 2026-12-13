@@ -94,6 +94,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
     }
 
     private lateinit var repository: OfflineTripRepository
+    private lateinit var callStateMonitor: CallStateMonitor
     private lateinit var sensorManager: SensorManager
     private lateinit var locationManager: LocationManager
     private lateinit var connectivityManager: ConnectivityManager
@@ -174,6 +175,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
         notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
         createNotificationChannel()
+        callStateMonitor = CallStateMonitor(this)
         Esp32UdpTransmitter.acquire(this)
         loopExecutor = Executors.newSingleThreadScheduledExecutor()
         rerouteExecutor = Executors.newSingleThreadExecutor()
@@ -226,6 +228,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
         HudRepository.isNavigating.value = true
 
         acquirePartialWakeLock()
+        callStateMonitor.start()
         seedInitialPosition(loaded.polyline.first())
         registerSensors50Hz()
         registerLocationUpdates()
@@ -472,10 +475,12 @@ class NavigationForegroundService : Service(), SensorEventListener {
         val sysNowMs = SystemClock.elapsedRealtime()
         if (sysNowMs - lastNotificationUpdateMs >= 1_000L) {
             lastNotificationUpdateMs = sysNowMs
-            val notifSummary = if (packet.recoveryBearingDeg != null) {
-                "${speed} km/h • Rejoin saved road (${packet.distanceToNextTurnMeters} m)"
-            } else {
-                String.format(
+            val currentCall = HudRepository.callState.value
+            val notifSummary = when {
+                currentCall.isRinging -> "Incoming call: ${currentCall.callerLabel}"
+                packet.recoveryBearingDeg != null ->
+                    "${speed} km/h • Rejoin saved road (${packet.distanceToNextTurnMeters} m)"
+                else -> String.format(
                     Locale.US,
                     "%d km/h • %s in %d m • %.1f km left",
                     speed,
@@ -596,6 +601,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
     private fun stopNavigationAndSelf() {
         loopFuture?.cancel(true)
         loopFuture = null
+        callStateMonitor.stop()
         sensorManager.unregisterListener(this)
         runCatching {
             locationManager.removeUpdates(gpsListener)
@@ -610,6 +616,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
     override fun onDestroy() {
         loopFuture?.cancel(true)
         loopFuture = null
+        callStateMonitor.stop()
         sensorManager.unregisterListener(this)
         runCatching {
             locationManager.removeUpdates(gpsListener)

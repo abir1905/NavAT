@@ -11,6 +11,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.View
+import com.example.navat.navigation.CallAlertState
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -65,6 +66,15 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
             field = value
             dirtyBuffer = true
             invalidate()
+        }
+
+    var callAlertState: CallAlertState = CallAlertState()
+        set(value) {
+            if (field != value) {
+                field = value
+                dirtyBuffer = true
+                invalidate()
+            }
         }
 
     var scaleMode: PreviewScaleMode = PreviewScaleMode.REAL_SIZE_1X
@@ -222,6 +232,51 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
     private val reusablePath = Path()
     private val roundaboutArcRect = RectF()
 
+    private val callHeaderPaint = Paint().apply {
+        color = Color.rgb(5, 150, 105) // Emerald green
+        style = Paint.Style.FILL
+    }
+
+    private val callHeaderAccentPaint = Paint().apply {
+        color = Color.rgb(52, 211, 153)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+    }
+
+    private val callHeaderTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 17f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val callPhoneIconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 3.5f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val callSubLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(52, 211, 153)
+        textSize = 12f
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val callCallerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 23f
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val callBottomSpeedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 20f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
     /**
      * Returns the exact target width and height in screen pixels for the current [scaleMode].
      */
@@ -285,6 +340,11 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
     private fun renderOffscreenBuffer() {
         val packet = mapPacket
         bufferCanvas.drawColor(Color.BLACK)
+
+        if (callAlertState.isRinging) {
+            drawIncomingCallScreen(bufferCanvas, packet, callAlertState)
+            return
+        }
 
         drawMapViewport(bufferCanvas, packet)
         drawTopBanner(bufferCanvas, packet)
@@ -456,5 +516,106 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
 
         canvas.drawText(unitText, rightEdge - unitWidth, baselineY, bottomUnitPaint)
         canvas.drawText(remainingValue, rightEdge - unitWidth - valueWidth, baselineY, bottomRemainingPaint)
+    }
+
+    private fun drawIncomingCallScreen(
+        canvas: Canvas,
+        packet: MapPacket,
+        callState: CallAlertState
+    ) {
+        val widthF = DISPLAY_WIDTH_PX.toFloat()
+        val heightF = DISPLAY_HEIGHT_PX.toFloat()
+        val headerHeight = 52f
+        val footerHeight = 36f
+        val footerTop = heightF - footerHeight
+
+        // 1. Top emerald-green header banner (52 px) with phone icon + "INCOMING CALL"
+        canvas.drawRect(0f, 0f, widthF, headerHeight, callHeaderPaint)
+        canvas.drawLine(0f, headerHeight - 0.5f, widthF, headerHeight - 0.5f, callHeaderAccentPaint)
+        drawPhoneHandsetIcon(canvas, centerX = 25f, centerY = 26f)
+        canvas.drawText("INCOMING CALL", 46f, 32f, callHeaderTextPaint)
+
+        // 2. Center panel with large bold white monospace caller label (auto-wrapped to max 2 lines)
+        val label = callState.callerLabel.trim().ifEmpty { "Incoming Call" }
+        val maxTextWidth = widthF - 24f
+        val lines = wrapTextToTwoLines(label, callCallerPaint, maxTextWidth)
+        val centerAreaMidY = headerHeight + (footerTop - headerHeight) * 0.5f
+
+        canvas.drawText("RINGING", widthF * 0.5f, centerAreaMidY - 38f, callSubLabelPaint)
+
+        if (lines.size == 1) {
+            canvas.drawText(lines[0], widthF * 0.5f, centerAreaMidY + 8f, callCallerPaint)
+        } else {
+            canvas.drawText(lines[0], widthF * 0.5f, centerAreaMidY - 6f, callCallerPaint)
+            canvas.drawText(lines[1], widthF * 0.5f, centerAreaMidY + 24f, callCallerPaint)
+        }
+
+        // 3. Bottom status bar (36 px) preserving current rider speed
+        canvas.drawRect(0f, footerTop, widthF, heightF, hudBackgroundPaint)
+        canvas.drawLine(0f, footerTop + 0.5f, widthF, footerTop + 0.5f, hudDividerPaint)
+
+        val speedText = "${packet.currentSpeedKmh}"
+        val unitText = " km/h"
+        val speedWidth = callBottomSpeedPaint.measureText(speedText)
+        val unitWidth = bottomUnitPaint.measureText(unitText)
+        val totalWidth = speedWidth + unitWidth
+        val startX = (widthF - totalWidth) * 0.5f
+        val baselineY = footerTop + 25f
+
+        canvas.drawText(speedText, startX, baselineY, callBottomSpeedPaint)
+        canvas.drawText(unitText, startX + speedWidth, baselineY, bottomUnitPaint)
+    }
+
+    private fun drawPhoneHandsetIcon(canvas: Canvas, centerX: Float, centerY: Float) {
+        reusablePath.reset()
+        // Bold curved phone handset silhouette
+        reusablePath.moveTo(centerX - 8f, centerY - 7f)
+        reusablePath.lineTo(centerX - 4f, centerY - 9f)
+        reusablePath.quadTo(centerX - 5f, centerY + 5f, centerX + 9f, centerY + 4f)
+        reusablePath.lineTo(centerX + 7f, centerY + 8f)
+        reusablePath.quadTo(centerX - 10f, centerY + 10f, centerX - 8f, centerY - 7f)
+        canvas.drawPath(reusablePath, callPhoneIconPaint)
+    }
+
+    private fun wrapTextToTwoLines(text: String, paint: Paint, maxWidth: Float): List<String> {
+        if (paint.measureText(text) <= maxWidth) return listOf(text)
+
+        val words = text.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (words.size > 1) {
+            var line1 = words[0]
+            var nextIdx = 1
+            while (nextIdx < words.size) {
+                val candidate = "$line1 ${words[nextIdx]}"
+                if (paint.measureText(candidate) <= maxWidth) {
+                    line1 = candidate
+                    nextIdx++
+                } else {
+                    break
+                }
+            }
+            if (nextIdx < words.size) {
+                val rest = words.subList(nextIdx, words.size).joinToString(" ")
+                val line2 = ellipsizeToWidth(rest, paint, maxWidth)
+                return listOf(ellipsizeToWidth(line1, paint, maxWidth), line2)
+            }
+        }
+
+        // Single long token (e.g. phone number without spaces): split by character count
+        val breakIdx = paint.breakText(text, true, maxWidth, null).coerceAtLeast(1)
+        val firstLine = text.substring(0, breakIdx)
+        val remaining = text.substring(breakIdx).trimStart()
+        return if (remaining.isEmpty()) {
+            listOf(firstLine)
+        } else {
+            listOf(firstLine, ellipsizeToWidth(remaining, paint, maxWidth))
+        }
+    }
+
+    private fun ellipsizeToWidth(text: String, paint: Paint, maxWidth: Float): String {
+        if (paint.measureText(text) <= maxWidth) return text
+        val ellipsis = "..."
+        val avail = (maxWidth - paint.measureText(ellipsis)).coerceAtLeast(0f)
+        val count = paint.breakText(text, true, avail, null).coerceAtLeast(0)
+        return text.substring(0, count) + ellipsis
     }
 }

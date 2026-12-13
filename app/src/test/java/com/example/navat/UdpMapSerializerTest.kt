@@ -1,5 +1,6 @@
 package com.example.navat
 
+import com.example.navat.navigation.CallAlertState
 import com.example.navat.streaming.UdpLinkStatus
 import com.example.navat.streaming.UdpMapSerializer
 import org.junit.Assert.assertEquals
@@ -7,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 
 class UdpMapSerializerTest {
 
@@ -87,6 +89,55 @@ class UdpMapSerializerTest {
         assertEquals(2.toByte(), UdpMapSerializer.encodeTurnIcon(MapPacket(turnArrowType = TurnArrowType.RIGHT)))
         assertEquals(3.toByte(), UdpMapSerializer.encodeTurnIcon(MapPacket(turnArrowType = TurnArrowType.U_TURN)))
         assertEquals(4.toByte(), UdpMapSerializer.encodeTurnIcon(MapPacket(turnArrowType = TurnArrowType.ROUNDABOUT)))
+    }
+
+    @Test
+    fun serialize_whenIncomingCallRinging_writesIcon6AndMax24AsciiCallerBytes() {
+        val packet = MapPacket(
+            currentSpeedKmh = 37,
+            distanceToNextTurnMeters = 200,
+            totalRemainingDistanceKm = 4.2f,
+            turnArrowType = TurnArrowType.RIGHT,
+            backgroundStreetLines = listOf(MapLine(0f, 0f, 10f, 10f)),
+            activeRouteLines = listOf(MapLine(10f, 10f, 20f, 20f))
+        )
+
+        val longCaller = "Very Long Rider Buddy Name 123456"
+        val ringingBytes = UdpMapSerializer.serialize(
+            packet = packet,
+            sequenceNumber = 42,
+            callState = CallAlertState(isRinging = true, callerLabel = longCaller)
+        )
+
+        // Header (12) + caller_len (1) + 24 ASCII bytes = 37 bytes
+        assertEquals(12 + 1 + 24, ringingBytes.size)
+        val buf = ByteBuffer.wrap(ringingBytes).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(0x4D.toByte(), buf.get())
+        assertEquals(0x50.toByte(), buf.get())
+        assertEquals(42.toShort(), buf.short)
+        assertEquals(37, buf.get().toInt() and 0xFF)
+        assertEquals(200, buf.short.toInt() and 0xFFFF)
+        assertEquals(42, buf.short.toInt() and 0xFFFF)
+        assertEquals(6, buf.get().toInt() and 0xFF) // turn_icon = 6 (INCOMING_CALL)
+        assertEquals(0, buf.get().toInt() and 0xFF) // bg_seg_count = 0
+        assertEquals(0, buf.get().toInt() and 0xFF) // rt_seg_count = 0
+
+        val callerLen = buf.get().toInt() and 0xFF
+        assertEquals(24, callerLen)
+        val callerPayload = ByteArray(callerLen)
+        buf.get(callerPayload)
+        assertEquals(longCaller.take(24), String(callerPayload, StandardCharsets.US_ASCII))
+
+        // When call ends, normal map packet resumes
+        val resumedBytes = UdpMapSerializer.serialize(
+            packet = packet,
+            sequenceNumber = 43,
+            callState = CallAlertState(isRinging = false)
+        )
+        assertEquals(12 + 2 * 8, resumedBytes.size)
+        assertEquals(2, resumedBytes[9].toInt() and 0xFF) // turn_icon = 2 (RIGHT)
+        assertEquals(1, resumedBytes[10].toInt() and 0xFF) // bg_seg_count = 1
+        assertEquals(1, resumedBytes[11].toInt() and 0xFF) // rt_seg_count = 1
     }
 
     @Test

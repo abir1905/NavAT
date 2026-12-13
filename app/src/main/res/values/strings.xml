@@ -10,6 +10,7 @@
     <string name="btn_play_route">Play Fake Route</string>
     <string name="btn_pause_route">Pause Route</string>
     <string name="btn_next_turn">Test Turn</string>
+    <string name="btn_test_call_alert">Test Call Alert (5s)</string>
     <string name="label_cyan_thickness">Cyan Route Line Thickness</string>
     <string name="label_map_zoom">Map Zoom</string>
     <string name="specs_header">Exact Pixel Specs (for 240 × 320 Display)</string>

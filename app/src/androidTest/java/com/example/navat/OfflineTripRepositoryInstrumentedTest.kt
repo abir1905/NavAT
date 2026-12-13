@@ -120,5 +120,11 @@ class OfflineTripRepositoryInstrumentedTest {
         assertEquals("Nandi Hills", parsedResults[0].title)
         assertEquals(13.3702, parsedResults[0].lat, 0.0001)
         assertEquals(77.6835, parsedResults[0].lng, 0.0001)
+
+        val monitor = com.example.navat.service.CallStateMonitor(context)
+        monitor.handleCallStateChange(android.telephony.TelephonyManager.CALL_STATE_RINGING, null)
+        assertTrue(com.example.navat.navigation.HudRepository.callState.value.isRinging)
+        monitor.handleCallStateChange(android.telephony.TelephonyManager.CALL_STATE_OFFHOOK, null)
+        assertEquals(false, com.example.navat.navigation.HudRepository.callState.value.isRinging)
     }
 }

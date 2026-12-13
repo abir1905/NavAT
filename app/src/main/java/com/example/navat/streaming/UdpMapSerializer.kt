@@ -4,13 +4,14 @@ import com.example.navat.HardwareDisplayPreviewView
 import com.example.navat.MapLine
 import com.example.navat.MapPacket
 import com.example.navat.TurnArrowType
+import com.example.navat.navigation.CallAlertState
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
 
 /**
- * Serializes a 240 x 320 [MapPacket] frame into a compact little-endian binary UDP datagram
- * (<= 532 bytes) matching the ESP32 receiver struct layout.
+ * Serializes a 240 x 320 [MapPacket] frame (or an active [CallAlertState] ringing overlay)
+ * into a compact little-endian binary UDP datagram matching the ESP32 receiver struct layout.
  */
 object UdpMapSerializer {
 
@@ -20,6 +21,7 @@ object UdpMapSerializer {
     const val BYTES_PER_SEGMENT = 8
     const val MAX_BG_SEGMENTS = 40
     const val MAX_RT_SEGMENTS = 25
+    const val MAX_CALLER_ASCII_BYTES = 24
 
     const val ICON_STRAIGHT: Byte = 0
     const val ICON_LEFT: Byte = 1
@@ -27,14 +29,72 @@ object UdpMapSerializer {
     const val ICON_U_TURN: Byte = 3
     const val ICON_ROUNDABOUT: Byte = 4
     const val ICON_OFF_ROUTE_COMPASS: Byte = 5
+    const val ICON_INCOMING_CALL: Byte = 6
 
-    fun serialize(packet: MapPacket, sequenceNumber: Int): ByteArray {
+    fun serialize(
+        packet: MapPacket,
+        sequenceNumber: Int,
+        callState: CallAlertState = CallAlertState()
+    ): ByteArray {
+        if (callState.isRinging) {
+            return serializeIncomingCall(packet, sequenceNumber, callState.callerLabel)
+        }
+
         val bgSegments = selectClosestSegments(packet.backgroundStreetLines, MAX_BG_SEGMENTS)
         val rtSegments = packet.activeRouteLines.take(MAX_RT_SEGMENTS)
 
         val totalBytes = HEADER_BYTES + (bgSegments.size + rtSegments.size) * BYTES_PER_SEGMENT
         val buffer = ByteBuffer.allocate(totalBytes).order(ByteOrder.LITTLE_ENDIAN)
 
+        writeCommonHeader(
+            buffer = buffer,
+            packet = packet,
+            sequenceNumber = sequenceNumber,
+            turnIcon = encodeTurnIcon(packet),
+            bgSegCount = bgSegments.size,
+            rtSegCount = rtSegments.size
+        )
+
+        for (seg in bgSegments) {
+            writeSegment(buffer, seg)
+        }
+        for (seg in rtSegments) {
+            writeSegment(buffer, seg)
+        }
+
+        return buffer.array()
+    }
+
+    private fun serializeIncomingCall(
+        packet: MapPacket,
+        sequenceNumber: Int,
+        callerLabel: String
+    ): ByteArray {
+        val callerBytes = toAsciiBytes(callerLabel, MAX_CALLER_ASCII_BYTES)
+        val totalBytes = HEADER_BYTES + 1 + callerBytes.size
+        val buffer = ByteBuffer.allocate(totalBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+        writeCommonHeader(
+            buffer = buffer,
+            packet = packet,
+            sequenceNumber = sequenceNumber,
+            turnIcon = ICON_INCOMING_CALL,
+            bgSegCount = 0,
+            rtSegCount = 0
+        )
+        buffer.put(callerBytes.size.toByte())
+        buffer.put(callerBytes)
+        return buffer.array()
+    }
+
+    private fun writeCommonHeader(
+        buffer: ByteBuffer,
+        packet: MapPacket,
+        sequenceNumber: Int,
+        turnIcon: Byte,
+        bgSegCount: Int,
+        rtSegCount: Int
+    ) {
         buffer.put(MAGIC_BYTE_0)
         buffer.put(MAGIC_BYTE_1)
         buffer.putShort((sequenceNumber and 0xFFFF).toShort())
@@ -46,18 +106,20 @@ object UdpMapSerializer {
                 .coerceIn(0, 65_535)
                 .toShort()
         )
-        buffer.put(encodeTurnIcon(packet))
-        buffer.put(bgSegments.size.toByte())
-        buffer.put(rtSegments.size.toByte())
+        buffer.put(turnIcon)
+        buffer.put(bgSegCount.toByte())
+        buffer.put(rtSegCount.toByte())
+    }
 
-        for (seg in bgSegments) {
-            writeSegment(buffer, seg)
+    fun toAsciiBytes(label: String, maxLen: Int = MAX_CALLER_ASCII_BYTES): ByteArray {
+        val clean = label.trim().ifEmpty { "Incoming Call" }
+        val cappedLen = clean.length.coerceAtMost(maxLen)
+        val out = ByteArray(cappedLen)
+        for (i in 0 until cappedLen) {
+            val code = clean[i].code
+            out[i] = if (code in 0x20..0x7E) code.toByte() else '?'.code.toByte()
         }
-        for (seg in rtSegments) {
-            writeSegment(buffer, seg)
-        }
-
-        return buffer.array()
+        return out
     }
 
     fun encodeTurnIcon(packet: MapPacket): Byte {
