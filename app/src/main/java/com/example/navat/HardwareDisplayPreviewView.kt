@@ -1,0 +1,460 @@
+package com.example.navat
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.util.AttributeSet
+import android.view.View
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * Preview scaling modes for the 240 x 320 hardware display canvas.
+ */
+enum class PreviewScaleMode {
+    /** Exact physical 36.7 mm x 49.0 mm size of a 2.4" JioPhone display. */
+    REAL_SIZE_1X,
+
+    /** 2x magnification using nearest-neighbor sampling to inspect pixel sharpness. */
+    ZOOM_2X,
+
+    /** Fits cleanly to the available preview width while keeping 3:4 aspect ratio. */
+    FIT_WIDTH
+}
+
+/**
+ * Custom View that renders [MapPacket] onto an exact 240 x 320 offscreen pixel grid
+ * and blits it with nearest-neighbor scaling (no blurry bilinear upscaling).
+ */
+class HardwareDisplayPreviewView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : View(context, attrs, defStyleAttr) {
+
+    companion object {
+        const val DISPLAY_WIDTH_PX = 240
+        const val DISPLAY_HEIGHT_PX = 320
+
+        const val PHYSICAL_WIDTH_MM = 36.7f
+        const val PHYSICAL_HEIGHT_MM = 49.0f
+
+        const val TOP_BANNER_HEIGHT_PX = 56f
+        const val BOTTOM_BAR_HEIGHT_PX = 44f
+        const val RIDER_ANCHOR_X_PX = 120f
+        const val RIDER_ANCHOR_Y_PX = 236f
+
+        const val DEFAULT_GREY_LINE_PX = 3f
+        const val DEFAULT_CYAN_LINE_PX = 8f
+        const val DEFAULT_MAP_ZOOM = 1.0f
+
+        const val TURN_DISTANCE_TEXT_PX = 26f
+        const val TURN_LABEL_TEXT_PX = 11f
+        const val BOTTOM_VALUE_TEXT_PX = 22f
+        const val BOTTOM_UNIT_TEXT_PX = 11f
+    }
+
+    var mapPacket: MapPacket = MapPacket()
+        set(value) {
+            field = value
+            dirtyBuffer = true
+            invalidate()
+        }
+
+    var scaleMode: PreviewScaleMode = PreviewScaleMode.REAL_SIZE_1X
+        set(value) {
+            if (field != value) {
+                field = value
+                requestLayout()
+                invalidate()
+            }
+        }
+
+    var cyanLineThicknessPx: Float = DEFAULT_CYAN_LINE_PX
+        set(value) {
+            val clamped = value.coerceIn(1f, 24f)
+            if (field != clamped) {
+                field = clamped
+                dirtyBuffer = true
+                invalidate()
+            }
+        }
+
+    var greyLineThicknessPx: Float = DEFAULT_GREY_LINE_PX
+        set(value) {
+            val clamped = value.coerceIn(1f, 12f)
+            if (field != clamped) {
+                field = clamped
+                dirtyBuffer = true
+                invalidate()
+            }
+        }
+
+    var mapZoom: Float = DEFAULT_MAP_ZOOM
+        set(value) {
+            val clamped = value.coerceIn(0.4f, 3.0f)
+            if (field != clamped) {
+                field = clamped
+                dirtyBuffer = true
+                invalidate()
+            }
+        }
+
+    // Exact 240 x 320 hardware pixel buffer.
+    private val pixelBuffer: Bitmap = Bitmap.createBitmap(
+        DISPLAY_WIDTH_PX,
+        DISPLAY_HEIGHT_PX,
+        Bitmap.Config.ARGB_8888
+    )
+    private val bufferCanvas = Canvas(pixelBuffer)
+    private var dirtyBuffer = true
+
+    private val srcRect = Rect(0, 0, DISPLAY_WIDTH_PX, DISPLAY_HEIGHT_PX)
+    private val dstRect = Rect()
+    private val mapClipRect = RectF(
+        0f,
+        TOP_BANNER_HEIGHT_PX,
+        DISPLAY_WIDTH_PX.toFloat(),
+        DISPLAY_HEIGHT_PX - BOTTOM_BAR_HEIGHT_PX
+    )
+
+    // Nearest-neighbor blit paint (zero blur when scaling 240x320 up).
+    private val blitPaint = Paint().apply {
+        isFilterBitmap = false
+        isAntiAlias = false
+        isDither = false
+    }
+
+    private val streetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(86, 94, 107)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val routePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.CYAN
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val riderFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 214, 0)
+        style = Paint.Style.FILL
+    }
+
+    private val riderOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val riderPath = Path().apply {
+        moveTo(RIDER_ANCHOR_X_PX, RIDER_ANCHOR_Y_PX - 12f)
+        lineTo(RIDER_ANCHOR_X_PX + 10f, RIDER_ANCHOR_Y_PX + 10f)
+        lineTo(RIDER_ANCHOR_X_PX, RIDER_ANCHOR_Y_PX + 4f)
+        lineTo(RIDER_ANCHOR_X_PX - 10f, RIDER_ANCHOR_Y_PX + 10f)
+        close()
+    }
+
+    private val hudBackgroundPaint = Paint().apply {
+        color = Color.rgb(16, 20, 26)
+        style = Paint.Style.FILL
+    }
+
+    private val hudDividerPaint = Paint().apply {
+        color = Color.rgb(44, 53, 66)
+        style = Paint.Style.STROKE
+        strokeWidth = 1f
+    }
+
+    private val turnArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val turnArrowHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+
+    private val turnDistancePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = TURN_DISTANCE_TEXT_PX
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val turnLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(152, 168, 184)
+        textSize = TURN_LABEL_TEXT_PX
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val bottomPrimaryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = BOTTOM_VALUE_TEXT_PX
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val bottomRemainingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.CYAN
+        textSize = BOTTOM_VALUE_TEXT_PX
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val bottomUnitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(152, 168, 184)
+        textSize = BOTTOM_UNIT_TEXT_PX
+        typeface = Typeface.DEFAULT
+    }
+
+    private val reusablePath = Path()
+    private val roundaboutArcRect = RectF()
+
+    /**
+     * Returns the exact target width and height in screen pixels for the current [scaleMode].
+     */
+    fun getTargetPixelDimensions(): Pair<Int, Int> {
+        val metrics = resources.displayMetrics
+        val realWidthPx = (PHYSICAL_WIDTH_MM / 25.4f * metrics.xdpi).roundToInt().coerceAtLeast(120)
+        val realHeightPx = (PHYSICAL_HEIGHT_MM / 25.4f * metrics.ydpi).roundToInt().coerceAtLeast(160)
+
+        return when (scaleMode) {
+            PreviewScaleMode.REAL_SIZE_1X -> realWidthPx to realHeightPx
+            PreviewScaleMode.ZOOM_2X -> {
+                val zoomWidth = (realWidthPx * 2).coerceAtLeast(DISPLAY_WIDTH_PX * 2)
+                val zoomHeight = (realHeightPx * 2).coerceAtLeast(DISPLAY_HEIGHT_PX * 2)
+                zoomWidth to zoomHeight
+            }
+            PreviewScaleMode.FIT_WIDTH -> {
+                val fallbackWidth = (metrics.widthPixels * 0.88f).roundToInt().coerceAtLeast(DISPLAY_WIDTH_PX)
+                val fallbackHeight = (fallbackWidth * DISPLAY_HEIGHT_PX / DISPLAY_WIDTH_PX.toFloat()).roundToInt()
+                fallbackWidth to fallbackHeight
+            }
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val (targetW, targetH) = getTargetPixelDimensions()
+
+        if (scaleMode == PreviewScaleMode.FIT_WIDTH) {
+            val specWidthMode = MeasureSpec.getMode(widthMeasureSpec)
+            val specWidthSize = MeasureSpec.getSize(widthMeasureSpec)
+            val measuredW = when (specWidthMode) {
+                MeasureSpec.EXACTLY, MeasureSpec.AT_MOST -> specWidthSize.coerceAtLeast(DISPLAY_WIDTH_PX)
+                else -> targetW
+            }
+            val measuredH = (measuredW * DISPLAY_HEIGHT_PX / DISPLAY_WIDTH_PX.toFloat()).roundToInt()
+            setMeasuredDimension(measuredW, measuredH)
+            return
+        }
+
+        val finalW = resolveUnconstrainedOrExact(targetW, widthMeasureSpec)
+        val finalH = resolveUnconstrainedOrExact(targetH, heightMeasureSpec)
+        setMeasuredDimension(finalW, finalH)
+    }
+
+    private fun resolveUnconstrainedOrExact(desired: Int, measureSpec: Int): Int {
+        return when (MeasureSpec.getMode(measureSpec)) {
+            MeasureSpec.EXACTLY -> MeasureSpec.getSize(measureSpec)
+            else -> desired
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (dirtyBuffer) {
+            renderOffscreenBuffer()
+            dirtyBuffer = false
+        }
+        dstRect.set(0, 0, width, height)
+        canvas.drawBitmap(pixelBuffer, srcRect, dstRect, blitPaint)
+    }
+
+    private fun renderOffscreenBuffer() {
+        val packet = mapPacket
+        bufferCanvas.drawColor(Color.BLACK)
+
+        drawMapViewport(bufferCanvas, packet)
+        drawTopBanner(bufferCanvas, packet)
+        drawBottomBar(bufferCanvas, packet)
+    }
+
+    private fun drawMapViewport(canvas: Canvas, packet: MapPacket) {
+        val saveCount = canvas.save()
+        canvas.clipRect(mapClipRect)
+
+        streetPaint.strokeWidth = greyLineThicknessPx
+        for (line in packet.backgroundStreetLines) {
+            canvas.drawLine(
+                zoomX(line.startX),
+                zoomY(line.startY),
+                zoomX(line.endX),
+                zoomY(line.endY),
+                streetPaint
+            )
+        }
+
+        routePaint.strokeWidth = cyanLineThicknessPx
+        for (line in packet.activeRouteLines) {
+            canvas.drawLine(
+                zoomX(line.startX),
+                zoomY(line.startY),
+                zoomX(line.endX),
+                zoomY(line.endY),
+                routePaint
+            )
+        }
+
+        // Draw yellow rider arrow at bottom-center on top of route lines.
+        canvas.drawPath(riderPath, riderFillPaint)
+        canvas.drawPath(riderPath, riderOutlinePaint)
+
+        canvas.restoreToCount(saveCount)
+    }
+
+    private fun zoomX(x: Float): Float = RIDER_ANCHOR_X_PX + (x - RIDER_ANCHOR_X_PX) * mapZoom
+
+    private fun zoomY(y: Float): Float = RIDER_ANCHOR_Y_PX + (y - RIDER_ANCHOR_Y_PX) * mapZoom
+
+    private fun drawTopBanner(canvas: Canvas, packet: MapPacket) {
+        canvas.drawRect(0f, 0f, DISPLAY_WIDTH_PX.toFloat(), TOP_BANNER_HEIGHT_PX, hudBackgroundPaint)
+        canvas.drawLine(
+            0f,
+            TOP_BANNER_HEIGHT_PX - 0.5f,
+            DISPLAY_WIDTH_PX.toFloat(),
+            TOP_BANNER_HEIGHT_PX - 0.5f,
+            hudDividerPaint
+        )
+
+        val recoveryBearing = packet.recoveryBearingDeg
+        if (recoveryBearing != null) {
+            drawRotatedRecoveryArrow(canvas, recoveryBearing)
+        } else {
+            drawTurnArrowIcon(canvas, packet.turnArrowType)
+        }
+
+        val distanceText = if (packet.distanceToNextTurnMeters >= 1000) {
+            String.format(Locale.US, "%.1f km", packet.distanceToNextTurnMeters / 1000f)
+        } else {
+            "${packet.distanceToNextTurnMeters} m"
+        }
+        val labelText = packet.bannerLabelOverride ?: packet.turnArrowType.label
+        canvas.drawText(distanceText, 64f, 31f, turnDistancePaint)
+        canvas.drawText(labelText, 64f, 47f, turnLabelPaint)
+    }
+
+    private fun drawRotatedRecoveryArrow(canvas: Canvas, bearingDeg: Float) {
+        val centerX = 30f
+        val centerY = 28f
+        val saveCount = canvas.save()
+        canvas.rotate(bearingDeg, centerX, centerY)
+        canvas.drawLine(centerX, centerY + 14f, centerX, centerY - 7f, turnArrowPaint)
+        drawArrowHead(canvas, tipX = centerX, tipY = centerY - 15f, dirX = 0f, dirY = -1f)
+        canvas.restoreToCount(saveCount)
+    }
+
+    private fun drawTurnArrowIcon(
+        canvas: Canvas,
+        type: TurnArrowType
+    ) {
+        val centerX = 30f
+        val centerY = 28f
+        reusablePath.reset()
+        when (type) {
+            TurnArrowType.STRAIGHT -> {
+                canvas.drawLine(centerX, centerY + 14f, centerX, centerY - 7f, turnArrowPaint)
+                drawArrowHead(canvas, tipX = centerX, tipY = centerY - 15f, dirX = 0f, dirY = -1f)
+            }
+            TurnArrowType.LEFT -> {
+                reusablePath.moveTo(centerX + 6f, centerY + 14f)
+                reusablePath.lineTo(centerX + 6f, centerY - 2f)
+                reusablePath.lineTo(centerX - 6f, centerY - 2f)
+                canvas.drawPath(reusablePath, turnArrowPaint)
+                drawArrowHead(canvas, tipX = centerX - 15f, tipY = centerY - 2f, dirX = -1f, dirY = 0f)
+            }
+            TurnArrowType.RIGHT -> {
+                reusablePath.moveTo(centerX - 6f, centerY + 14f)
+                reusablePath.lineTo(centerX - 6f, centerY - 2f)
+                reusablePath.lineTo(centerX + 6f, centerY - 2f)
+                canvas.drawPath(reusablePath, turnArrowPaint)
+                drawArrowHead(canvas, tipX = centerX + 15f, tipY = centerY - 2f, dirX = 1f, dirY = 0f)
+            }
+            TurnArrowType.U_TURN -> {
+                reusablePath.moveTo(centerX + 8f, centerY + 14f)
+                reusablePath.lineTo(centerX + 8f, centerY - 4f)
+                roundaboutArcRect.set(centerX - 8f, centerY - 12f, centerX + 8f, centerY + 4f)
+                reusablePath.arcTo(roundaboutArcRect, 0f, -180f, false)
+                reusablePath.lineTo(centerX - 8f, centerY + 5f)
+                canvas.drawPath(reusablePath, turnArrowPaint)
+                drawArrowHead(canvas, tipX = centerX - 8f, tipY = centerY + 14f, dirX = 0f, dirY = 1f)
+            }
+            TurnArrowType.ROUNDABOUT -> {
+                // Entry stem from bottom into ring, then right exit arrow.
+                canvas.drawLine(centerX - 2f, centerY + 15f, centerX - 2f, centerY + 6f, turnArrowPaint)
+                roundaboutArcRect.set(centerX - 10f, centerY - 10f, centerX + 6f, centerY + 6f)
+                canvas.drawOval(roundaboutArcRect, turnArrowPaint)
+                canvas.drawLine(centerX + 6f, centerY - 2f, centerX + 10f, centerY - 2f, turnArrowPaint)
+                drawArrowHead(canvas, tipX = centerX + 17f, tipY = centerY - 2f, dirX = 1f, dirY = 0f)
+            }
+        }
+    }
+
+    private fun drawArrowHead(
+        canvas: Canvas,
+        tipX: Float,
+        tipY: Float,
+        dirX: Float,
+        dirY: Float
+    ) {
+        val length = 9f
+        val halfWidth = 6.5f
+        val baseX = tipX - dirX * length
+        val baseY = tipY - dirY * length
+        val perpX = -dirY
+        val perpY = dirX
+
+        reusablePath.reset()
+        reusablePath.moveTo(tipX, tipY)
+        reusablePath.lineTo(baseX + perpX * halfWidth, baseY + perpY * halfWidth)
+        reusablePath.lineTo(baseX - perpX * halfWidth, baseY - perpY * halfWidth)
+        reusablePath.close()
+        canvas.drawPath(reusablePath, turnArrowHeadPaint)
+    }
+
+    private fun drawBottomBar(canvas: Canvas, packet: MapPacket) {
+        val topY = DISPLAY_HEIGHT_PX - BOTTOM_BAR_HEIGHT_PX
+        canvas.drawRect(0f, topY, DISPLAY_WIDTH_PX.toFloat(), DISPLAY_HEIGHT_PX.toFloat(), hudBackgroundPaint)
+        canvas.drawLine(0f, topY + 0.5f, DISPLAY_WIDTH_PX.toFloat(), topY + 0.5f, hudDividerPaint)
+
+        val baselineY = topY + 29f
+
+        // Left: current speed + km/h
+        val speedValue = "${packet.currentSpeedKmh}"
+        val speedX = 10f
+        canvas.drawText(speedValue, speedX, baselineY, bottomPrimaryPaint)
+        val speedWidth = bottomPrimaryPaint.measureText(speedValue)
+        canvas.drawText(" km/h", speedX + speedWidth, baselineY, bottomUnitPaint)
+
+        // Right: remaining distance + km
+        val remainingValue = String.format(Locale.US, "%.1f", packet.totalRemainingDistanceKm)
+        val unitText = " km"
+        val unitWidth = bottomUnitPaint.measureText(unitText)
+        val valueWidth = bottomRemainingPaint.measureText(remainingValue)
+        val rightEdge = DISPLAY_WIDTH_PX - 10f
+
+        canvas.drawText(unitText, rightEdge - unitWidth, baselineY, bottomUnitPaint)
+        canvas.drawText(remainingValue, rightEdge - unitWidth - valueWidth, baselineY, bottomRemainingPaint)
+    }
+}

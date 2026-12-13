@@ -1,0 +1,101 @@
+package com.example.navat.streaming
+
+import com.example.navat.HardwareDisplayPreviewView
+import com.example.navat.MapLine
+import com.example.navat.MapPacket
+import com.example.navat.TurnArrowType
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.roundToInt
+
+/**
+ * Serializes a 240 x 320 [MapPacket] frame into a compact little-endian binary UDP datagram
+ * (<= 532 bytes) matching the ESP32 receiver struct layout.
+ */
+object UdpMapSerializer {
+
+    const val MAGIC_BYTE_0: Byte = 0x4D // 'M'
+    const val MAGIC_BYTE_1: Byte = 0x50 // 'P'
+    const val HEADER_BYTES = 12
+    const val BYTES_PER_SEGMENT = 8
+    const val MAX_BG_SEGMENTS = 40
+    const val MAX_RT_SEGMENTS = 25
+
+    const val ICON_STRAIGHT: Byte = 0
+    const val ICON_LEFT: Byte = 1
+    const val ICON_RIGHT: Byte = 2
+    const val ICON_U_TURN: Byte = 3
+    const val ICON_ROUNDABOUT: Byte = 4
+    const val ICON_OFF_ROUTE_COMPASS: Byte = 5
+
+    fun serialize(packet: MapPacket, sequenceNumber: Int): ByteArray {
+        val bgSegments = selectClosestSegments(packet.backgroundStreetLines, MAX_BG_SEGMENTS)
+        val rtSegments = packet.activeRouteLines.take(MAX_RT_SEGMENTS)
+
+        val totalBytes = HEADER_BYTES + (bgSegments.size + rtSegments.size) * BYTES_PER_SEGMENT
+        val buffer = ByteBuffer.allocate(totalBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+        buffer.put(MAGIC_BYTE_0)
+        buffer.put(MAGIC_BYTE_1)
+        buffer.putShort((sequenceNumber and 0xFFFF).toShort())
+        buffer.put(packet.currentSpeedKmh.coerceIn(0, 255).toByte())
+        buffer.putShort(packet.distanceToNextTurnMeters.coerceIn(0, 65_535).toShort())
+        buffer.putShort(
+            (packet.totalRemainingDistanceKm * 10f)
+                .roundToInt()
+                .coerceIn(0, 65_535)
+                .toShort()
+        )
+        buffer.put(encodeTurnIcon(packet))
+        buffer.put(bgSegments.size.toByte())
+        buffer.put(rtSegments.size.toByte())
+
+        for (seg in bgSegments) {
+            writeSegment(buffer, seg)
+        }
+        for (seg in rtSegments) {
+            writeSegment(buffer, seg)
+        }
+
+        return buffer.array()
+    }
+
+    fun encodeTurnIcon(packet: MapPacket): Byte {
+        if (packet.recoveryBearingDeg != null) {
+            return ICON_OFF_ROUTE_COMPASS
+        }
+        return when (packet.turnArrowType) {
+            TurnArrowType.STRAIGHT -> ICON_STRAIGHT
+            TurnArrowType.LEFT -> ICON_LEFT
+            TurnArrowType.RIGHT -> ICON_RIGHT
+            TurnArrowType.U_TURN -> ICON_U_TURN
+            TurnArrowType.ROUNDABOUT -> ICON_ROUNDABOUT
+        }
+    }
+
+    private fun selectClosestSegments(lines: List<MapLine>, limit: Int): List<MapLine> {
+        if (lines.size <= limit) return lines
+        val anchorX = HardwareDisplayPreviewView.RIDER_ANCHOR_X_PX
+        val anchorY = HardwareDisplayPreviewView.RIDER_ANCHOR_Y_PX
+        return lines
+            .sortedBy { seg ->
+                val midX = (seg.startX + seg.endX) * 0.5f - anchorX
+                val midY = (seg.startY + seg.endY) * 0.5f - anchorY
+                midX * midX + midY * midY
+            }
+            .take(limit)
+    }
+
+    private fun writeSegment(buffer: ByteBuffer, seg: MapLine) {
+        buffer.putShort(toClampedShort(seg.startX))
+        buffer.putShort(toClampedShort(seg.startY))
+        buffer.putShort(toClampedShort(seg.endX))
+        buffer.putShort(toClampedShort(seg.endY))
+    }
+
+    private fun toClampedShort(value: Float): Short {
+        return value.roundToInt()
+            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            .toShort()
+    }
+}
