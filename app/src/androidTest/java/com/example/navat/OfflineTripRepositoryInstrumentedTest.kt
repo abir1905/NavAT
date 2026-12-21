@@ -122,9 +122,14 @@ class OfflineTripRepositoryInstrumentedTest {
         assertEquals(77.6835, parsedResults[0].lng, 0.0001)
 
         val monitor = com.example.navat.service.CallStateMonitor(context)
-        monitor.handleCallStateChange(android.telephony.TelephonyManager.CALL_STATE_RINGING, null)
+        monitor.start()
+        monitor.stop()
+        monitor.start()
+        monitor.handleCallStateChange(android.telephony.TelephonyManager.CALL_STATE_RINGING, "+919876543210")
         assertTrue(com.example.navat.navigation.HudRepository.callState.value.isRinging)
         monitor.handleCallStateChange(android.telephony.TelephonyManager.CALL_STATE_OFFHOOK, null)
         assertEquals(false, com.example.navat.navigation.HudRepository.callState.value.isRinging)
+        monitor.dispose()
+        monitor.dispose()
     }
 }

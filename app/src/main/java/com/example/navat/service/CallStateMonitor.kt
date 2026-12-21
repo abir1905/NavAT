@@ -102,7 +102,17 @@ class CallStateMonitor(context: Context) {
         if (HudRepository.callState.value.isRinging) {
             HudRepository.callState.value = CallAlertState(isRinging = false)
         }
-        lookupExecutor.shutdownNow()
+    }
+
+    /**
+     * Releases all listeners and permanently shuts down [lookupExecutor].
+     * Call when the owning component is being destroyed.
+     */
+    fun dispose() {
+        stop()
+        if (!lookupExecutor.isShutdown) {
+            lookupExecutor.shutdownNow()
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.S)

@@ -27,7 +27,11 @@ data class RouteProgressMatch(
     val nearestSegmentIndex: Int,
     val nearestPointOnRoute: GeoPoint,
     val distanceToRouteMeters: Double,
-    val remainingDistanceMeters: Double
+    val remainingDistanceMeters: Double,
+    val progressMeters: Double = 0.0,
+    val distToNextTurnMeters: Int = 0,
+    val nextTurnType: TurnArrowType = TurnArrowType.STRAIGHT,
+    val distRemainingKm10: Int = 0
 )
 
 data class NearestRoadMatch(
@@ -55,7 +59,8 @@ object RoadProjector {
         routeManeuvers: List<StoredManeuver>,
         nearbyRoadSegments: List<OsmRoadSegment>,
         recoveryMatch: NearestRoadMatch? = null,
-        isOfflineRecoveryActive: Boolean = false
+        isOfflineRecoveryActive: Boolean = false,
+        precomputedProgress: RouteProgressMatch? = null
     ): Pair<MapPacket, RouteProgressMatch> {
         val metersPerLngDeg =
             EARTH_METERS_PER_LAT_DEG * cos(Math.toRadians(riderPosition.lat)).coerceAtLeast(0.1)
@@ -84,7 +89,9 @@ object RoadProjector {
         }
 
         // 2. Match rider position to active route polyline and project nearby route window.
-        val routeMatch = computeRouteProgress(riderPosition, routePolyline, metersPerLngDeg)
+        val routeMatch = precomputedProgress
+            ?: RouteProgressTracker(PrecomputedRoute.from(routePolyline, routeManeuvers))
+                .updateProgress(riderPosition)
         val cyanLines = projectRouteWindow(
             riderPosition = riderPosition,
             routePolyline = routePolyline,
@@ -110,15 +117,9 @@ object RoadProjector {
                     "REJOIN ROAD"
                 )
             } else {
-                val nextManeuver = findNextManeuver(
-                    riderPosition = riderPosition,
-                    routePolyline = routePolyline,
-                    routeMatch = routeMatch,
-                    maneuvers = routeManeuvers
-                )
                 Quad(
-                    nextManeuver.first.coerceAtLeast(5),
-                    nextManeuver.second,
+                    routeMatch.distToNextTurnMeters.coerceAtLeast(0),
+                    routeMatch.nextTurnType,
                     null,
                     null
                 )
@@ -127,9 +128,7 @@ object RoadProjector {
         val packet = MapPacket(
             currentSpeedKmh = speedKmh.coerceAtLeast(0),
             distanceToNextTurnMeters = turnDistanceMeters,
-            totalRemainingDistanceKm = (routeMatch.remainingDistanceMeters / 1000.0)
-                .toFloat()
-                .coerceAtLeast(0.0f),
+            totalRemainingDistanceKm = (routeMatch.distRemainingKm10 / 10.0f).coerceAtLeast(0.0f),
             turnArrowType = turnArrowType,
             backgroundStreetLines = greyLines,
             activeRouteLines = cyanLines,
@@ -205,58 +204,11 @@ object RoadProjector {
     fun computeRouteProgress(
         riderPosition: GeoPoint,
         routePolyline: List<GeoPoint>,
-        metersPerLngDeg: Double = EARTH_METERS_PER_LAT_DEG * cos(Math.toRadians(riderPosition.lat)).coerceAtLeast(0.1)
+        @Suppress("UNUSED_PARAMETER") metersPerLngDeg: Double =
+            EARTH_METERS_PER_LAT_DEG * cos(Math.toRadians(riderPosition.lat)).coerceAtLeast(0.1)
     ): RouteProgressMatch {
-        if (routePolyline.isEmpty()) {
-            return RouteProgressMatch(0, riderPosition, 0.0, 0.0)
-        }
-        if (routePolyline.size == 1) {
-            val dist = OverpassRoadClient.haversineMeters(riderPosition, routePolyline[0])
-            return RouteProgressMatch(0, routePolyline[0], dist, dist)
-        }
-
-        var bestIdx = 0
-        var bestT = 0.0
-        var bestDistSq = Double.MAX_VALUE
-        var bestLat = routePolyline[0].lat
-        var bestLng = routePolyline[0].lng
-
-        for (i in 0 until routePolyline.size - 1) {
-            val a = routePolyline[i]
-            val b = routePolyline[i + 1]
-            val ax = (a.lng - riderPosition.lng) * metersPerLngDeg
-            val ay = (a.lat - riderPosition.lat) * EARTH_METERS_PER_LAT_DEG
-            val bx = (b.lng - riderPosition.lng) * metersPerLngDeg
-            val by = (b.lat - riderPosition.lat) * EARTH_METERS_PER_LAT_DEG
-
-            val t = projectParameter(ax, ay, bx, by)
-            val px = ax + (bx - ax) * t
-            val py = ay + (by - ay) * t
-            val dSq = px * px + py * py
-            if (dSq < bestDistSq) {
-                bestDistSq = dSq
-                bestIdx = i
-                bestT = t
-                bestLat = a.lat + (b.lat - a.lat) * t
-                bestLng = a.lng + (b.lng - a.lng) * t
-            }
-        }
-
-        val nearestPoint = GeoPoint(bestLat, bestLng)
-        var remaining = OverpassRoadClient.haversineMeters(nearestPoint, routePolyline[bestIdx + 1])
-        for (i in (bestIdx + 1) until routePolyline.size - 1) {
-            remaining += OverpassRoadClient.haversineMeters(routePolyline[i], routePolyline[i + 1])
-        }
-
-        // Ignore unused bestT lint by asserting it's bounded
-        if (bestT < 0.0) remaining += 0.0
-
-        return RouteProgressMatch(
-            nearestSegmentIndex = bestIdx,
-            nearestPointOnRoute = nearestPoint,
-            distanceToRouteMeters = sqrt(bestDistSq),
-            remainingDistanceMeters = remaining
-        )
+        return RouteProgressTracker(PrecomputedRoute.from(routePolyline, emptyList()))
+            .updateProgress(riderPosition)
     }
 
     private fun projectRouteWindow(
@@ -302,29 +254,6 @@ object RoadProjector {
             lines += MapLine(p1.first, p1.second, p2.first, p2.second)
         }
         return lines
-    }
-
-    private fun findNextManeuver(
-        riderPosition: GeoPoint,
-        routePolyline: List<GeoPoint>,
-        routeMatch: RouteProgressMatch,
-        maneuvers: List<StoredManeuver>
-    ): Pair<Int, TurnArrowType> {
-        if (maneuvers.size <= 1) {
-            return routeMatch.remainingDistanceMeters.toInt() to TurnArrowType.STRAIGHT
-        }
-
-        // Pick the closest upcoming maneuver ahead of or near the rider's segment.
-        val riderWindowStart = routePolyline[routeMatch.nearestSegmentIndex]
-        for (m in maneuvers) {
-            val dist = OverpassRoadClient.haversineMeters(riderPosition, m.location)
-            if (dist >= 12.0 && dist <= 2500.0 && m.turnType != TurnArrowType.STRAIGHT) {
-                return dist.toInt() to m.turnType
-            }
-        }
-        val fallbackDist = OverpassRoadClient.haversineMeters(riderPosition, riderWindowStart)
-            .coerceAtLeast(routeMatch.remainingDistanceMeters)
-        return fallbackDist.toInt() to TurnArrowType.STRAIGHT
     }
 
     private fun metersToScreen(

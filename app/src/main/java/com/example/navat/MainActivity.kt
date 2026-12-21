@@ -5,14 +5,13 @@ import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Choreographer
@@ -27,6 +26,7 @@ import android.widget.TextView
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
@@ -44,16 +44,18 @@ import com.example.navat.maps.GoogleMapsLinkExtractor
 import com.example.navat.maps.OsmPlaceSearchClient
 import com.example.navat.maps.PlaceSearchResult
 import com.example.navat.maps.ResolvedDestination
+import com.example.navat.navigation.BtLinkStatus
 import com.example.navat.navigation.CallAlertState
 import com.example.navat.navigation.HudRepository
+import com.example.navat.navigation.HudTransportMode
 import com.example.navat.service.NavigationForegroundService
+import com.example.navat.streaming.Esp32BluetoothTransmitter
 import com.example.navat.streaming.Esp32UdpTransmitter
 import com.example.navat.streaming.UdpLinkStatus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.google.android.gms.common.api.ResolvableApiException
-import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.LocationSettingsRequest
@@ -76,6 +78,7 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS_NAME = "navat_prefs"
         private const val KEY_HOME_LAT = "home_lat"
         private const val KEY_HOME_LNG = "home_lng"
+        private const val KEY_BATTERY_OPT_PROMPTED = "battery_opt_prompted"
         private const val FAKE_ROUTE_UDP_PERIOD_MS = 20L // 50 Hz desk test stream
         private const val UDP_METRICS_REFRESH_MS = 500L
     }
@@ -105,6 +108,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressTripDownload: LinearProgressIndicator
     private lateinit var tvTripStatus: TextView
 
+    private lateinit var toggleTransportMode: MaterialButtonToggleGroup
+    private lateinit var layoutBtTransportControls: View
+    private lateinit var layoutWifiTransportControls: View
+    private lateinit var tvSelectedBtDevice: TextView
+    private lateinit var btnPickBtDevice: MaterialButton
+    private lateinit var btnReconnectBt: MaterialButton
     private lateinit var tvEsp32ConnectionState: TextView
     private lateinit var tvEsp32Metrics: TextView
     private lateinit var etEsp32Ip: TextInputEditText
@@ -113,7 +122,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var switchAllowAnyWifi: MaterialSwitch
 
     private lateinit var tripRepository: OfflineTripRepository
-    private lateinit var fusedLocationClient: FusedLocationProviderClient
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val searchExecutor = Executors.newSingleThreadExecutor()
     private val fakeUdpExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
@@ -153,13 +161,31 @@ class MainActivity : AppCompatActivity() {
     private var pendingDestinationAfterGps: SelectedDestination? = null
     private var pendingAutoResumeAfterSettings = false
     private var pendingStartLiveNavAfterPermission = false
-    private var gpsCancellationSignal: CancellationSignal? = null
+    private var hasPromptedBatteryOptimization = false
+    private var pendingHomeRequestId: Long = 0L
+    private var passiveHomeFixMode = false
     private var testCallAlertJob: Job? = null
+    private var pendingBtPermissionAction: (() -> Unit)? = null
 
     private val udpMetricsDecayTicker = object : Runnable {
         override fun run() {
-            renderUdpLinkStatus(Esp32UdpTransmitter.getStatus())
+            renderActiveTransportUi()
             mainHandler.postDelayed(this, UDP_METRICS_REFRESH_MS)
+        }
+    }
+
+    private val btPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val granted = Esp32BluetoothTransmitter.hasBluetoothConnectPermission(this)
+        val action = pendingBtPermissionAction
+        pendingBtPermissionAction = null
+        if (granted) {
+            Esp32BluetoothTransmitter.reconnectNow(this)
+            action?.invoke()
+        } else {
+            tvTripStatus.text = "Bluetooth permission needed to connect to DisplayESP."
+            renderActiveTransportUi()
         }
     }
 
@@ -167,7 +193,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            fetchFusedCurrentLocation(pendingAutoResumeAfterSettings)
+            requestHomeFixFromService(pendingAutoResumeAfterSettings)
         } else {
             pendingAutoResumeAfterSettings = false
             pendingDownloadAfterGps = null
@@ -184,6 +210,11 @@ class MainActivity : AppCompatActivity() {
         if (pendingStartLiveNavAfterPermission) {
             pendingStartLiveNavAfterPermission = false
             if (locationGranted) {
+                if (Esp32BluetoothTransmitter.hasBluetoothConnectPermission(this) &&
+                    HudRepository.transportMode.value == HudTransportMode.BLUETOOTH_SPP
+                ) {
+                    Esp32BluetoothTransmitter.reconnectNow(this)
+                }
                 startLiveForegroundNavigation()
             } else {
                 tvTripStatus.setText(R.string.status_location_denied)
@@ -245,8 +276,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         tripRepository = OfflineTripRepository(this)
-        fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         Esp32UdpTransmitter.initConfig(this)
+        Esp32BluetoothTransmitter.initConfig(this)
         bindViews()
         setupInitialState()
         setupListeners()
@@ -284,12 +315,53 @@ class MainActivity : AppCompatActivity() {
                 }
                 launch {
                     HudRepository.udpStats.collect {
-                        renderUdpLinkStatus(Esp32UdpTransmitter.getStatus())
+                        renderActiveTransportUi()
+                    }
+                }
+                launch {
+                    HudRepository.transportMode.collect {
+                        renderActiveTransportUi()
+                    }
+                }
+                launch {
+                    HudRepository.btConnectionState.collect {
+                        renderActiveTransportUi()
+                    }
+                }
+                launch {
+                    HudRepository.btStats.collect {
+                        renderActiveTransportUi()
                     }
                 }
                 launch {
                     HudRepository.callState.collect { callAlert ->
                         dialogPreviewView?.callAlertState = callAlert
+                    }
+                }
+                launch {
+                    HudRepository.homeFixResult.collect { result ->
+                        val expectedId = pendingHomeRequestId
+                        if (expectedId == 0L || result.requestId != expectedId) {
+                            return@collect
+                        }
+                        pendingHomeRequestId = 0L
+                        val shouldResume = pendingAutoResumeAfterSettings
+                        val isPassive = passiveHomeFixMode
+                        pendingAutoResumeAfterSettings = false
+                        passiveHomeFixMode = false
+                        val point = result.point?.takeIf { it.isValid() }
+                        if (point != null) {
+                            onHomeGpsAcquired(point, shouldResume, showStatusText = !isPassive)
+                        } else if (!isPassive) {
+                            pendingDownloadAfterGps = null
+                            pendingDestinationAfterGps = null
+                            val errorMsg = result.errorMessage
+                            if (!errorMsg.isNullOrBlank()) {
+                                tvTripStatus.text = errorMsg
+                            } else {
+                                tvTripStatus.setText(R.string.status_missing_home)
+                            }
+                        }
                     }
                 }
             }
@@ -331,13 +403,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        Esp32UdpTransmitter.acquire(this)
+        Esp32BluetoothTransmitter.setUiActive(this, true)
         mainHandler.post(udpMetricsDecayTicker)
     }
 
     override fun onStop() {
         mainHandler.removeCallbacks(udpMetricsDecayTicker)
-        Esp32UdpTransmitter.release()
+        Esp32BluetoothTransmitter.setUiActive(this, false)
         super.onStop()
     }
 
@@ -373,6 +445,12 @@ class MainActivity : AppCompatActivity() {
         progressTripDownload = findViewById(R.id.progressTripDownload)
         tvTripStatus = findViewById(R.id.tvTripStatus)
 
+        toggleTransportMode = findViewById(R.id.toggleTransportMode)
+        layoutBtTransportControls = findViewById(R.id.layoutBtTransportControls)
+        layoutWifiTransportControls = findViewById(R.id.layoutWifiTransportControls)
+        tvSelectedBtDevice = findViewById(R.id.tvSelectedBtDevice)
+        btnPickBtDevice = findViewById(R.id.btnPickBtDevice)
+        btnReconnectBt = findViewById(R.id.btnReconnectBt)
         tvEsp32ConnectionState = findViewById(R.id.tvEsp32ConnectionState)
         tvEsp32Metrics = findViewById(R.id.tvEsp32Metrics)
         etEsp32Ip = findViewById(R.id.etEsp32Ip)
@@ -400,7 +478,14 @@ class MainActivity : AppCompatActivity() {
         etEsp32Ip.setText(udpStatus.targetIp)
         etEsp32Port.setText(udpStatus.targetPort.toString())
         switchAllowAnyWifi.isChecked = udpStatus.allowAnyWifi
-        renderUdpLinkStatus(udpStatus)
+
+        val modeButtonId = if (HudRepository.transportMode.value == HudTransportMode.WIFI_UDP) {
+            R.id.btnTransportWifiUdp
+        } else {
+            R.id.btnTransportBluetooth
+        }
+        toggleTransportMode.check(modeButtonId)
+        renderActiveTransportUi()
 
         updateControlReadouts()
         updateLiveNavButtonState(HudRepository.isNavigating.value)
@@ -421,7 +506,9 @@ class MainActivity : AppCompatActivity() {
 
         btnCycleTurn.setOnClickListener {
             turnCycleIndex = (turnCycleIndex + 1) % turnOrder.size
-            applyPreviewPacket(simulator.jumpBeforeTurn(turnOrder[turnCycleIndex]))
+            val packet = simulator.jumpBeforeTurn(turnOrder[turnCycleIndex])
+            applyPreviewPacket(packet)
+            Esp32BluetoothTransmitter.sendHudFrame(packet)
         }
 
         btnTestCallAlert.setOnClickListener {
@@ -467,6 +554,34 @@ class MainActivity : AppCompatActivity() {
                 updateLiveNavButtonState(isRunning = false)
             } else {
                 requestPermissionsAndStartLiveNav()
+            }
+        }
+
+        toggleTransportMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val chosenMode = if (checkedId == R.id.btnTransportWifiUdp) {
+                HudTransportMode.WIFI_UDP
+            } else {
+                HudTransportMode.BLUETOOTH_SPP
+            }
+            if (HudRepository.transportMode.value != chosenMode) {
+                Esp32BluetoothTransmitter.setTransportMode(this, chosenMode)
+                if (chosenMode == HudTransportMode.BLUETOOTH_SPP) {
+                    ensureBtPermissionsThen(onReady = {})
+                }
+            }
+            renderActiveTransportUi()
+        }
+
+        btnPickBtDevice.setOnClickListener {
+            ensureBtPermissionsThen {
+                showPairedBluetoothDevicePicker()
+            }
+        }
+
+        btnReconnectBt.setOnClickListener {
+            ensureBtPermissionsThen {
+                Esp32BluetoothTransmitter.reconnectNow(this)
             }
         }
 
@@ -636,6 +751,104 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun renderActiveTransportUi() {
+        val mode = HudRepository.transportMode.value
+        if (mode == HudTransportMode.BLUETOOTH_SPP) {
+            layoutBtTransportControls.visibility = View.VISIBLE
+            layoutWifiTransportControls.visibility = View.GONE
+            val btStatus: BtLinkStatus = Esp32BluetoothTransmitter.getStatus()
+            tvEsp32ConnectionState.text = btStatus.connectionState
+            val targetLabel = if (btStatus.deviceAddress.isNotEmpty()) {
+                "${btStatus.deviceName} (${btStatus.deviceAddress})"
+            } else {
+                btStatus.deviceName
+            }
+            tvSelectedBtDevice.text = if (btStatus.detailMessage.isNotEmpty()) {
+                "Paired Target: $targetLabel • ${btStatus.detailMessage}"
+            } else {
+                "Paired Target: $targetLabel"
+            }
+            tvEsp32Metrics.text = String.format(
+                Locale.US,
+                "SPP: %s  |  Rate: %d pkt/s (20 Hz max)  |  Last: %d B",
+                btStatus.deviceName,
+                btStatus.packetsPerSec,
+                btStatus.lastPacketBytes
+            )
+        } else {
+            layoutBtTransportControls.visibility = View.GONE
+            layoutWifiTransportControls.visibility = View.VISIBLE
+            renderUdpLinkStatus(Esp32UdpTransmitter.getStatus())
+        }
+    }
+
+    private fun ensureBtPermissionsThen(onReady: () -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            onReady()
+            return
+        }
+        val missing = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing += Manifest.permission.BLUETOOTH_CONNECT
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing += Manifest.permission.BLUETOOTH_SCAN
+        }
+        if (missing.isEmpty()) {
+            onReady()
+        } else {
+            pendingBtPermissionAction = onReady
+            btPermissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun showPairedBluetoothDevicePicker() {
+        val paired = Esp32BluetoothTransmitter.getPairedDevices(this)
+        if (paired.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("No Paired Bluetooth Devices")
+                .setMessage(
+                    "Pair your ESP32 (\"DisplayESP\") in Android Bluetooth Settings first, then tap Reconnect."
+                )
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+
+        val currentStatus = Esp32BluetoothTransmitter.getStatus()
+        val labels = paired.map { "${it.name} (${it.address})" }.toTypedArray()
+        var selectedIdx = paired.indexOfFirst {
+            (currentStatus.deviceAddress.isNotEmpty() &&
+                it.address.equals(currentStatus.deviceAddress, ignoreCase = true)) ||
+                it.name.equals(currentStatus.deviceName, ignoreCase = true)
+        }
+        if (selectedIdx < 0) selectedIdx = 0
+
+        AlertDialog.Builder(this)
+            .setTitle("Select Paired ESP32 Bluetooth")
+            .setSingleChoiceItems(labels, selectedIdx) { dialog, which ->
+                val picked = paired[which]
+                Esp32BluetoothTransmitter.selectDevice(this, picked.name, picked.address)
+                renderActiveTransportUi()
+                dialog.dismiss()
+            }
+            .setNeutralButton("Use \"DisplayESP\" Default") { dialog, _ ->
+                Esp32BluetoothTransmitter.selectDevice(
+                    this,
+                    Esp32BluetoothTransmitter.DEFAULT_DEVICE_NAME,
+                    ""
+                )
+                renderActiveTransportUi()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun renderUdpLinkStatus(status: UdpLinkStatus) {
         tvEsp32ConnectionState.text = status.connectionHeadline()
         tvEsp32Metrics.text = String.format(
@@ -654,13 +867,13 @@ class MainActivity : AppCompatActivity() {
             isRinging = true,
             callerLabel = "Rider Buddy"
         )
-        Esp32UdpTransmitter.sendFrame(currentPreviewPacket)
+        Esp32BluetoothTransmitter.sendHudFrame(currentPreviewPacket)
         tvTripStatus.text = "Test Call Alert active (5s): Rider Buddy"
 
         testCallAlertJob = lifecycleScope.launch {
             delay(5_000L)
             HudRepository.callState.value = CallAlertState(isRinging = false)
-            Esp32UdpTransmitter.sendFrame(currentPreviewPacket)
+            Esp32BluetoothTransmitter.sendHudFrame(currentPreviewPacket)
             if (!HudRepository.isNavigating.value) {
                 updateSavedTripUi(activeTripSummary)
             }
@@ -678,6 +891,18 @@ class MainActivity : AppCompatActivity() {
             PackageManager.PERMISSION_GRANTED
         ) {
             missingPermissions += Manifest.permission.POST_NOTIFICATIONS
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missingPermissions += Manifest.permission.BLUETOOTH_CONNECT
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missingPermissions += Manifest.permission.BLUETOOTH_SCAN
+            }
         }
         val callPermissions = listOf(
             Manifest.permission.READ_PHONE_STATE,
@@ -700,13 +925,39 @@ class MainActivity : AppCompatActivity() {
 
     private fun startLiveForegroundNavigation() {
         val summary = activeTripSummary ?: return
-        applyEsp32SettingsFromUi()
+        if (HudRepository.transportMode.value == HudTransportMode.WIFI_UDP) {
+            applyEsp32SettingsFromUi()
+        }
         stopRouteAnimation()
         ContextCompat.startForegroundService(
             this,
             NavigationForegroundService.startIntent(this, summary.tripId, selectedLiveLeg)
         )
         updateLiveNavButtonState(isRunning = true)
+        maybePromptIgnoreBatteryOptimizationsOnce()
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun maybePromptIgnoreBatteryOptimizationsOnce() {
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
+        if (pm.isIgnoringBatteryOptimizations(packageName) || hasPromptedBatteryOptimization) {
+            return
+        }
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_BATTERY_OPT_PROMPTED, false)) {
+            hasPromptedBatteryOptimization = true
+            return
+        }
+        hasPromptedBatteryOptimization = true
+        prefs.edit { putBoolean(KEY_BATTERY_OPT_PROMPTED, true) }
+        runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        }
     }
 
     private fun updateLiveNavButtonState(isRunning: Boolean) {
@@ -719,12 +970,8 @@ class MainActivity : AppCompatActivity() {
         val savedHome = readSavedHome()
         if (savedHome != null) {
             etHomeCoords.setText(formatGeoPoint(savedHome))
-        } else {
-            val gpsHome = getLastKnownLocationIfPermitted()
-            if (gpsHome != null) {
-                saveHome(gpsHome)
-                etHomeCoords.setText(formatGeoPoint(gpsHome))
-            }
+        } else if (hasLocationPermission()) {
+            requestHomeFixFromService(autoResumePendingDownload = false, silentOnError = true)
         }
 
         ioExecutor.execute {
@@ -880,12 +1127,6 @@ class MainActivity : AppCompatActivity() {
             }
             return parsed
         }
-        val gpsImmediate = getLastKnownLocationIfPermitted()
-        if (gpsImmediate != null) {
-            saveHome(gpsImmediate)
-            etHomeCoords.setText(formatGeoPoint(gpsImmediate))
-            return gpsImmediate
-        }
         if (hasLocationPermission()) {
             pendingDownloadAfterGps = sharedText to subject
             checkLocationSettingsAndFetchGps(autoResumePendingDownload = true)
@@ -904,12 +1145,6 @@ class MainActivity : AppCompatActivity() {
                 return null
             }
             return parsed
-        }
-        val gpsImmediate = getLastKnownLocationIfPermitted()
-        if (gpsImmediate != null) {
-            saveHome(gpsImmediate)
-            etHomeCoords.setText(formatGeoPoint(gpsImmediate))
-            return gpsImmediate
         }
         if (hasLocationPermission()) {
             pendingDestinationAfterGps = dest
@@ -1003,7 +1238,7 @@ class MainActivity : AppCompatActivity() {
         LocationServices.getSettingsClient(this)
             .checkLocationSettings(settingsRequest)
             .addOnSuccessListener {
-                fetchFusedCurrentLocation(autoResumePendingDownload)
+                requestHomeFixFromService(autoResumePendingDownload)
             }
             .addOnFailureListener { exception ->
                 if (exception is ResolvableApiException) {
@@ -1011,63 +1246,36 @@ class MainActivity : AppCompatActivity() {
                         val intentSenderRequest = IntentSenderRequest.Builder(exception.resolution).build()
                         locationSettingsLauncher.launch(intentSenderRequest)
                     }.onFailure {
-                        fillHomeFromGps(autoResumePendingDownload)
+                        requestHomeFixFromService(autoResumePendingDownload)
                     }
                 } else {
                     // Fallback when Google Play Services location settings check isn't available
-                    fillHomeFromGps(autoResumePendingDownload)
+                    requestHomeFixFromService(autoResumePendingDownload)
                 }
             }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun fetchFusedCurrentLocation(autoResumePendingDownload: Boolean) {
+    private fun requestHomeFixFromService(
+        autoResumePendingDownload: Boolean,
+        silentOnError: Boolean = false
+    ) {
         if (!hasLocationPermission()) return
-        tvTripStatus.setText(R.string.status_fetching_gps)
-
-        fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
-            .addOnSuccessListener { location ->
-                val point = location?.let { GeoPoint(it.latitude, it.longitude) }?.takeIf { it.isValid() }
-                if (point != null) {
-                    pendingAutoResumeAfterSettings = false
-                    onHomeGpsAcquired(point, autoResumePendingDownload)
-                } else {
-                    fusedLocationClient.lastLocation
-                        .addOnSuccessListener { lastLoc ->
-                            val lastPoint = lastLoc
-                                ?.let { GeoPoint(it.latitude, it.longitude) }
-                                ?.takeIf { it.isValid() }
-                            if (lastPoint != null) {
-                                pendingAutoResumeAfterSettings = false
-                                onHomeGpsAcquired(lastPoint, autoResumePendingDownload)
-                            } else {
-                                fillHomeFromGps(autoResumePendingDownload)
-                            }
-                        }
-                        .addOnFailureListener {
-                            fillHomeFromGps(autoResumePendingDownload)
-                        }
-                }
-            }
-            .addOnFailureListener {
-                fillHomeFromGps(autoResumePendingDownload)
-            }
-    }
-
-    private fun fillHomeFromGps(autoResumePendingDownload: Boolean) {
-        val cached = getLastKnownLocationIfPermitted()
-        if (cached != null) {
-            pendingAutoResumeAfterSettings = false
-            onHomeGpsAcquired(cached, autoResumePendingDownload)
-            return
+        pendingAutoResumeAfterSettings = autoResumePendingDownload
+        passiveHomeFixMode = silentOnError
+        if (!silentOnError) {
+            tvTripStatus.setText(R.string.status_fetching_gps)
         }
-
-        tvTripStatus.setText(R.string.status_fetching_gps)
-        requestSingleFreshGpsFix { freshPoint ->
+        val requestId = System.nanoTime().let { now ->
+            if (now <= 0L || now == pendingHomeRequestId) pendingHomeRequestId + 1L else now
+        }
+        pendingHomeRequestId = requestId
+        runCatching {
+            startService(NavigationForegroundService.fetchHomeFixIntent(this, requestId))
+        }.onFailure {
+            pendingHomeRequestId = 0L
             pendingAutoResumeAfterSettings = false
-            if (freshPoint != null) {
-                onHomeGpsAcquired(freshPoint, autoResumePendingDownload)
-            } else {
+            passiveHomeFixMode = false
+            if (!silentOnError) {
                 pendingDownloadAfterGps = null
                 pendingDestinationAfterGps = null
                 tvTripStatus.setText(R.string.status_missing_home)
@@ -1075,10 +1283,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun onHomeGpsAcquired(point: GeoPoint, autoResumePendingDownload: Boolean) {
+    private fun onHomeGpsAcquired(
+        point: GeoPoint,
+        autoResumePendingDownload: Boolean,
+        showStatusText: Boolean = true
+    ) {
         saveHome(point)
         etHomeCoords.setText(formatGeoPoint(point))
-        tvTripStatus.text = String.format(Locale.US, "Home set from GPS: %s", formatGeoPoint(point))
+        if (showStatusText) {
+            tvTripStatus.text = String.format(Locale.US, "Home set from GPS: %s", formatGeoPoint(point))
+        }
 
         if (autoResumePendingDownload) {
             val pendingLink = pendingDownloadAfterGps
@@ -1102,73 +1316,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun requestSingleFreshGpsFix(onResult: (GeoPoint?) -> Unit) {
-        if (!hasLocationPermission()) {
-            onResult(null)
-            return
-        }
-        val lm = getSystemService(LOCATION_SERVICE) as? LocationManager
-        if (lm == null) {
-            onResult(null)
-            return
-        }
-
-        val provider = when {
-            lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
-            lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
-            else -> null
-        }
-
-        if (provider == null) {
-            onResult(null)
-            return
-        }
-
-        gpsCancellationSignal?.cancel()
-        val signal = CancellationSignal()
-        gpsCancellationSignal = signal
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            lm.getCurrentLocation(provider, signal, mainExecutor) { location ->
-                onResult(location?.let { GeoPoint(it.latitude, it.longitude) }?.takeIf { it.isValid() })
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            lm.requestSingleUpdate(
-                provider,
-                object : LocationListener {
-                    override fun onLocationChanged(location: Location) {
-                        onResult(GeoPoint(location.latitude, location.longitude).takeIf { it.isValid() })
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-                },
-                Looper.getMainLooper()
-            )
-        }
-    }
-
     private fun hasLocationPermission(): Boolean {
         val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
         val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
         return fine == PackageManager.PERMISSION_GRANTED || coarse == PackageManager.PERMISSION_GRANTED
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun getLastKnownLocationIfPermitted(): GeoPoint? {
-        if (!hasLocationPermission()) return null
-        val lm = getSystemService(LOCATION_SERVICE) as? LocationManager ?: return null
-        val providers = lm.getProviders(true)
-        var best: Location? = null
-        for (provider in providers) {
-            val loc = lm.getLastKnownLocation(provider) ?: continue
-            if (best == null || loc.accuracy < best.accuracy) {
-                best = loc
-            }
-        }
-        return best?.let { GeoPoint(it.latitude, it.longitude) }?.takeIf { it.isValid() }
     }
 
     private fun saveHome(home: GeoPoint) {
@@ -1191,7 +1342,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun startRouteAnimation() {
         if (isRoutePlaying) return
-        applyEsp32SettingsFromUi()
+        if (HudRepository.transportMode.value == HudTransportMode.WIFI_UDP) {
+            applyEsp32SettingsFromUi()
+        } else {
+            ensureBtPermissionsThen(onReady = {})
+        }
         isRoutePlaying = true
         lastFrameNanos = 0L
         btnPlayPauseRoute.setText(R.string.btn_pause_route)
@@ -1200,7 +1355,7 @@ class MainActivity : AppCompatActivity() {
         fakeUdpFuture = fakeUdpExecutor.scheduleWithFixedDelay(
             {
                 if (isRoutePlaying) {
-                    Esp32UdpTransmitter.sendFrame(simulator.latestPacket)
+                    Esp32BluetoothTransmitter.sendHudFrame(simulator.latestPacket)
                 }
             },
             0L,
@@ -1227,7 +1382,7 @@ class MainActivity : AppCompatActivity() {
                 fakeUdpFuture = fakeUdpExecutor.scheduleWithFixedDelay(
                     {
                         if (isRoutePlaying) {
-                            Esp32UdpTransmitter.sendFrame(simulator.latestPacket)
+                            Esp32BluetoothTransmitter.sendHudFrame(simulator.latestPacket)
                         }
                     },
                     0L,
@@ -1252,7 +1407,7 @@ class MainActivity : AppCompatActivity() {
         dialogPreviewView = null
         dialogDimensionsView = null
         pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
-        gpsCancellationSignal?.cancel()
+        pendingHomeRequestId = 0L
         ioExecutor.shutdownNow()
         searchExecutor.shutdownNow()
         fakeUdpExecutor.shutdownNow()

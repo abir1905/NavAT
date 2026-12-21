@@ -35,6 +35,10 @@
     <string name="hint_osm_search">Search OpenStreetMap destination…</string>
     <string name="btn_osm_search">Search</string>
     <string name="esp32_card_header">ESP32 Hardware Link</string>
+    <string name="transport_bt_spp">Bluetooth SPP (ESP32)</string>
+    <string name="transport_wifi_udp">Wi-Fi UDP (Laptop Test)</string>
+    <string name="btn_pick_bt_device">Select Paired BT</string>
+    <string name="btn_reconnect_bt">Reconnect</string>
     <string name="hint_esp32_ip">ESP32 IP</string>
     <string name="hint_esp32_port">UDP Port</string>
     <string name="btn_apply_esp32">Apply</string>

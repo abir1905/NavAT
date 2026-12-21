@@ -133,6 +133,10 @@ object OverpassRoadClient {
     /**
      * Downloads and deduplicates OSM road segments around [polylines] using proper form-encoded
      * OkHttp POST requests, trying the backup mirror if the primary server returns XHTML/XML or fails.
+     *
+     * @param onChunkProgress Optional progress callback reporting `(completedChunks, totalChunks)`
+     *   where `completedChunks` is the number of endpoint attempts made (`1..OVERPASS_ENDPOINTS.size`)
+     *   and `totalChunks` is `OVERPASS_ENDPOINTS.size`.
      */
     @Throws(IOException::class)
     fun fetchCorridorStreets(
@@ -151,7 +155,7 @@ object OverpassRoadClient {
             try {
                 val jsonBody = executeOverpassFormPost(endpoint, query)
                 val parsed = parseOverpassWays(jsonBody, seenWayIds)
-                onChunkProgress?.invoke(index + 1, 1)
+                onChunkProgress?.invoke(index + 1, OVERPASS_ENDPOINTS.size)
                 return parsed
             } catch (e: IOException) {
                 lastError = e

@@ -15,6 +15,8 @@ import com.example.navat.maps.OsrmRouteResult
 import com.example.navat.maps.OsrmRoutingClient
 import com.example.navat.maps.OverpassRoadClient
 import com.example.navat.maps.ResolvedDestination
+import com.example.navat.navigation.PrecomputedRoute
+import com.example.navat.navigation.RouteProgressTracker
 import com.example.navat.navigation.StoredManeuver
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -351,17 +353,15 @@ class OfflineTripRepository(context: Context) {
             cyanLines += MapLine(p1.first, p1.second, p2.first, p2.second)
         }
 
-        var remainingMeters = 0.0
-        for (i in anchorIdx until points.size - 1) {
-            remainingMeters += OverpassRoadClient.haversineMeters(points[i], points[i + 1])
-        }
+        val maneuvers = loadManeuvers(db, tripId, leg)
+        val tracker = RouteProgressTracker(PrecomputedRoute.from(points, maneuvers))
+        val progress = tracker.updateProgress(rider)
 
-        val nextManeuver = findNextManeuver(db, tripId, leg, rider)
         return MapPacket(
             currentSpeedKmh = 36,
-            distanceToNextTurnMeters = nextManeuver.first.coerceAtLeast(10),
-            totalRemainingDistanceKm = (remainingMeters / 1000.0).toFloat().coerceAtLeast(0.1f),
-            turnArrowType = nextManeuver.second,
+            distanceToNextTurnMeters = progress.distToNextTurnMeters,
+            totalRemainingDistanceKm = (progress.distRemainingKm10 / 10.0f).coerceAtLeast(0.0f),
+            turnArrowType = progress.nextTurnType,
             backgroundStreetLines = greyLines,
             activeRouteLines = cyanLines
         )
@@ -421,35 +421,6 @@ class OfflineTripRepository(context: Context) {
             }
         }
         return result
-    }
-
-    private fun findNextManeuver(
-        db: SQLiteDatabase,
-        tripId: Long,
-        leg: TripLeg,
-        rider: GeoPoint
-    ): Pair<Int, TurnArrowType> {
-        db.rawQuery(
-            """
-            SELECT lat, lng, turn_type FROM ${NavAtDatabaseHelper.TABLE_ROUTE_MANEUVERS}
-            WHERE trip_id = ? AND leg = ? AND seq_index > 0
-            ORDER BY seq_index ASC
-            """.trimIndent(),
-            arrayOf(tripId.toString(), leg.dbValue)
-        ).use { c ->
-            var bestDist = Double.MAX_VALUE
-            var bestType = TurnArrowType.STRAIGHT
-            while (c.moveToNext()) {
-                val pt = GeoPoint(c.getDouble(0), c.getDouble(1))
-                val dist = OverpassRoadClient.haversineMeters(rider, pt)
-                if (dist in 15.0..bestDist) {
-                    bestDist = dist
-                    bestType = runCatching { TurnArrowType.valueOf(c.getString(2)) }
-                        .getOrDefault(TurnArrowType.STRAIGHT)
-                }
-            }
-            return (if (bestDist == Double.MAX_VALUE) 250 else bestDist.toInt()) to bestType
-        }
     }
 
     private fun projectToScreen(
