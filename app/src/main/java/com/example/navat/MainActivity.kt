@@ -306,11 +306,12 @@ class MainActivity : AppCompatActivity() {
                         if (navigating && isStaticOverviewOpen) {
                             stopStaticOverviewPreview()
                         }
+                        syncPreviewCanvasPauseState()
                     }
                 }
                 launch {
                     HudRepository.latestPacket.collect { packet ->
-                        if (packet != null && !isStaticOverviewOpen) {
+                        if (packet != null && !isStaticOverviewOpen && !isLiveEsp32StreamingActive()) {
                             applyPreviewPacket(packet)
                         }
                     }
@@ -331,6 +332,7 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     HudRepository.hybridStatus.collect {
                         renderHybridStatusPill()
+                        syncPreviewCanvasPauseState()
                     }
                 }
                 launch {
@@ -617,7 +619,19 @@ class MainActivity : AppCompatActivity() {
         dialogPreviewView?.applyDisplayConfig(saved)
         renderDisplayCustomizationReadouts(saved)
 
-        if (!reprojectPreview || HudRepository.isNavigating.value || isStaticOverviewOpen) return
+        if (HudRepository.isNavigating.value) return
+
+        if (isStaticOverviewOpen) {
+            staticOverviewPacket?.let { overviewPkt ->
+                Esp32HybridTransmitter.setStaticPreviewPacket(overviewPkt)
+            }
+            return
+        }
+
+        if (!reprojectPreview) {
+            Esp32HybridTransmitter.sendHudFrame(currentPreviewPacket)
+            return
+        }
 
         val summary = activeTripSummary
         if (summary != null) {
@@ -1756,6 +1770,15 @@ class MainActivity : AppCompatActivity() {
         searchExecutor.shutdownNow()
     }
 
+    private fun isLiveEsp32StreamingActive(): Boolean =
+        HudRepository.isNavigating.value &&
+            HudRepository.hybridStatus.value.phase == HybridHudPhase.HOTSPOT_UDP_ONLY &&
+            !HudRepository.hybridStatus.value.esp32Ip.isNullOrBlank()
+
+    private fun syncPreviewCanvasPauseState() {
+        dialogPreviewView?.isPausedForEsp32Stream = isLiveEsp32StreamingActive() && !isStaticOverviewOpen
+    }
+
     private fun applyPreviewPacket(packet: MapPacket) {
         currentPreviewPacket = packet
         if (!HudRepository.isNavigating.value && HudRepository.latestPacket.value !== packet) {
@@ -1848,7 +1871,8 @@ class MainActivity : AppCompatActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
                     HudRepository.latestPacket.collect { packet ->
-                        if (packet != null && !isStaticOverviewOpen) {
+                        if (packet != null && !isStaticOverviewOpen && !isLiveEsp32StreamingActive()) {
+                            dlgPreview.isPausedForEsp32Stream = false
                             dlgPreview.mapPacket = packet
                         }
                     }
@@ -1860,7 +1884,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 launch {
                     HudRepository.isNavigating.collect { navigating ->
-                        if (navigating && !isStaticOverviewOpen) {
+                        syncPreviewCanvasPauseState()
+                        if (navigating && !isStaticOverviewOpen && !isLiveEsp32StreamingActive()) {
                             HudRepository.latestPacket.value?.let { dlgPreview.mapPacket = it }
                         }
                     }
@@ -1872,6 +1897,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        syncPreviewCanvasPauseState()
 
         dlgToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener

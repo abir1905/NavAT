@@ -3,10 +3,12 @@ package com.example.navat
 import com.example.navat.maps.GeoPoint
 import com.example.navat.maps.OsmRoadSegment
 import com.example.navat.navigation.HeadingFusionEngine
+import com.example.navat.navigation.HudDisplayConfig
 import com.example.navat.navigation.HudRepository
 import com.example.navat.navigation.LIVE_MAX_BG_SEGS
 import com.example.navat.navigation.LIVE_MAX_RT_SEGS
 import com.example.navat.navigation.LiveNavigationTelemetry
+import com.example.navat.navigation.LiveProjectionScratch
 import com.example.navat.navigation.NavigationLiveState
 import com.example.navat.navigation.NearestRoadMatch
 import com.example.navat.navigation.OffRouteRecoveryTracker
@@ -668,5 +670,154 @@ class LiveNavigationEngineTest {
             "Expected connected intersection near center x=120 to win 40th slot",
             priorityPacket.backgroundStreetLines.any { kotlin.math.abs(it.endX - 120f) < 5f && it.endY < 75f }
         )
+    }
+
+    @Test
+    fun liveNavigationMarkersAndStyleSync_projectsRotatedStartDestAndUpdatesLockFreeStyle() {
+        val rider = GeoPoint(12.9000, 77.5000)
+        // Start is 60m South (~0.00054 deg lat -> visible at anchor if North-up), Dest is 60m East (~0.00055 deg lng)
+        val start = GeoPoint(12.9000, 77.5000)
+        val mid = GeoPoint(12.9005, 77.5000)
+        val nearDest = GeoPoint(12.9005, 77.50055)
+        val farDest = GeoPoint(12.9100, 77.5000) // ~1.1 km North -> off-screen
+
+        // Facing East (90 deg): nearDest lies ahead (~60m East -> UP of rider anchor y < 236)
+        val (nearPacket, _) = RoadProjector.projectLiveFrame(
+            riderPosition = rider,
+            compassHeadingDeg = 90f,
+            speedKmh = 20,
+            routePolyline = listOf(start, mid, nearDest),
+            routeManeuvers = emptyList(),
+            roadPolylines = emptyList(),
+            mapZoom = 1.0f
+        )
+        assertFalse(nearPacket.isStaticOverview)
+        assertNotNull(nearPacket.overviewStartPoint)
+        assertNotNull(nearPacket.overviewEndPoint)
+        // Facing East: 60m East projects UP (< RIDER_ANCHOR_Y_PX)
+        assertTrue(nearPacket.overviewEndPoint!!.y < HardwareDisplayPreviewView.RIDER_ANCHOR_Y_PX)
+
+        // Update lock-free display style via HudRepository and confirm ST trailer reads it without locking
+        val prevConfig = HudRepository.displayConfig.value
+        try {
+            HudRepository.publishDisplayConfig(
+                HudDisplayConfig(
+                    mapZoom = 1.5f,
+                    routeLineWidthPx = 9f,
+                    arrowScale = 1.6f,
+                    routeColorHex = "#FFD600"
+                )
+            )
+            assertEquals(9f, HudRepository.liveDisplayStyle.routeWidthPx, 0.001f)
+            assertEquals(1.6f, HudRepository.liveDisplayStyle.arrowScale, 0.001f)
+            assertEquals(0xFFFFD600.toInt(), HudRepository.liveDisplayStyle.routeColorArgb)
+
+            val (farPacket, _) = RoadProjector.projectLiveFrame(
+                riderPosition = rider,
+                compassHeadingDeg = 0f,
+                speedKmh = 30,
+                routePolyline = listOf(start, mid, farDest),
+                routeManeuvers = emptyList(),
+                roadPolylines = emptyList(),
+                mapZoom = HudRepository.liveDisplayStyle.mapZoom
+            )
+            val bytes = UdpMapSerializer.serialize(farPacket, sequenceNumber = 7)
+            val stOffset = 12 + (farPacket.backgroundStreetLines.size + farPacket.activeRouteLines.size) * 8
+            assertEquals(stOffset + 15, bytes.size)
+            assertEquals('S'.code.toByte(), bytes[stOffset])
+            assertEquals('T'.code.toByte(), bytes[stOffset + 1])
+            assertEquals(9, bytes[stOffset + 2].toInt() and 0xFF)
+            assertEquals(16, bytes[stOffset + 3].toInt() and 0xFF)
+            // Start is at rider anchor (visible -> bit 0 = 1), farDest is 1.1km away (off-screen -> bit 1 = 0), isPreview = 0 -> flags = 0x01
+            assertEquals(0x01, bytes[stOffset + 6].toInt() and 0xFF)
+        } finally {
+            HudRepository.publishDisplayConfig(prevConfig)
+        }
+    }
+
+    @Test
+    fun zeroAllocScratchProjection_cullsDistantWaysAndMatchesPacketOutput() {
+        val rider = GeoPoint(12.9000, 77.5000)
+        val route = listOf(
+            GeoPoint(12.8995, 77.5000),
+            GeoPoint(12.9000, 77.5000),
+            GeoPoint(12.9012, 77.5000),
+            GeoPoint(12.9012, 77.5010)
+        )
+        val maneuvers = listOf(
+            StoredManeuver(
+                location = GeoPoint(12.9012, 77.5000),
+                turnType = TurnArrowType.RIGHT,
+                distanceMeters = 133.0,
+                streetName = "Cross Rd"
+            )
+        )
+        val nearRoad = RoadPolyline(
+            osmWayId = 101L,
+            highwayType = "residential",
+            points = listOf(GeoPoint(12.9003, 77.4995), GeoPoint(12.9003, 77.5005))
+        )
+        val farOutOfBoundsRoad = RoadPolyline(
+            osmWayId = 202L,
+            highwayType = "primary",
+            points = listOf(GeoPoint(12.9300, 77.5300), GeoPoint(12.9320, 77.5320))
+        )
+        val roads = listOf(nearRoad, farOutOfBoundsRoad)
+        val precomputed = PrecomputedRoute.from(route, maneuvers)
+        val match = RouteProgressTracker(precomputed).updateProgress(rider)
+
+        val scratch = LiveProjectionScratch()
+        RoadProjector.projectLiveIntoScratch(
+            riderPosition = rider,
+            compassHeadingDeg = 18f,
+            speedKmh = 35,
+            routePolyline = route,
+            roadPolylines = roads,
+            precomputedProgress = match,
+            mapZoom = 1.1f,
+            scratch = scratch
+        )
+        assertEquals(2, scratch.outWaysTotal)
+        assertEquals(1, scratch.outWaysCulled)
+        assertTrue(scratch.outBgCount >= 1)
+        assertTrue(scratch.outRtCount >= 1)
+
+        val (framePacket, _) = RoadProjector.projectLiveFrame(
+            riderPosition = rider,
+            compassHeadingDeg = 18f,
+            speedKmh = 35,
+            routePolyline = route,
+            routeManeuvers = maneuvers,
+            roadPolylines = roads,
+            precomputedProgress = match,
+            mapZoom = 1.1f
+        )
+        val expectedBytes = UdpMapSerializer.serialize(framePacket, sequenceNumber = 9)
+        val actualBuf = ByteArray(UdpMapSerializer.MAX_PACKET_BUFFER_BYTES)
+        val written = UdpMapSerializer.serializeScratchInto(
+            scratch = scratch,
+            sequenceNumber = 9,
+            outBuffer = actualBuf
+        )
+        assertEquals(expectedBytes.size, written)
+        assertTrue(expectedBytes.contentEquals(actualBuf.copyOf(written)))
+
+        val prevConfig = HudRepository.displayConfig.value
+        try {
+            HudRepository.publishDisplayConfig(
+                HudDisplayConfig(
+                    mapZoom = 1.75f,
+                    routeLineWidthPx = 6f,
+                    arrowScale = 1.2f,
+                    routeColorHex = "#00FF88"
+                )
+            )
+            assertEquals(1.75f, HudRepository.liveMapZoom, 0.001f)
+            assertEquals(6f, HudRepository.liveRouteWidthPx, 0.001f)
+            assertEquals(1.2f, HudRepository.liveArrowScale, 0.001f)
+            assertEquals(HudRepository.argbToRgb565(0xFF00FF88.toInt()), HudRepository.liveRouteColor565)
+        } finally {
+            HudRepository.publishDisplayConfig(prevConfig)
+        }
     }
 }

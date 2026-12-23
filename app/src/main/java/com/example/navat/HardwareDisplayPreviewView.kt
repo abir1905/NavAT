@@ -65,9 +65,15 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
         const val BOTTOM_UNIT_TEXT_PX = 11f
     }
 
+    @Volatile
+    var isPausedForEsp32Stream: Boolean = false
+
     var mapPacket: MapPacket = MapPacket()
         set(value) {
             field = value
+            if (isPausedForEsp32Stream && !value.isStaticOverview && !callAlertState.isRinging) {
+                return
+            }
             dirtyBuffer = true
             invalidate()
         }
@@ -209,7 +215,7 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
     }
 
     private val startMarkerInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(33, 150, 243)
+        color = Color.rgb(229, 57, 53) // Red Start dot
         style = Paint.Style.FILL
     }
 
@@ -219,7 +225,19 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
     }
 
     private val endMarkerInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(255, 87, 34)
+        color = Color.rgb(33, 150, 243) // Blue Destination dot
+        style = Paint.Style.FILL
+    }
+
+    private val markerLetterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 9.0f
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val overviewNorthArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(33, 150, 243)
         style = Paint.Style.FILL
     }
 
@@ -483,15 +501,12 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
                 canvas.drawLine(line.startX, line.startY, line.endX, line.endY, routePaint)
             }
 
-            packet.overviewStartPoint?.let { start ->
-                canvas.drawCircle(start.x, start.y, 5.5f, startMarkerOuterPaint)
-                canvas.drawCircle(start.x, start.y, 3.5f, startMarkerInnerPaint)
-            }
-
-            packet.overviewEndPoint?.let { end ->
-                canvas.drawCircle(end.x, end.y, 6.0f, endMarkerOuterPaint)
-                canvas.drawCircle(end.x, end.y, 4.0f, endMarkerInnerPaint)
-            }
+            drawStartDestMarkers(
+                canvas = canvas,
+                startPt = packet.overviewStartPoint,
+                destPt = packet.overviewEndPoint,
+                zoomFactor = 1.0f
+            )
 
             canvas.restoreToCount(saveCount)
             return
@@ -523,11 +538,45 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
             )
         }
 
-        // Draw yellow rider arrow at bottom-center on top of route lines.
+        drawStartDestMarkers(
+            canvas = canvas,
+            startPt = packet.overviewStartPoint,
+            destPt = packet.overviewEndPoint,
+            zoomFactor = effectiveZoom
+        )
+
+        // Draw yellow rider arrow at bottom-center on top of route lines and markers.
         canvas.drawPath(riderPath, riderFillPaint)
         canvas.drawPath(riderPath, riderOutlinePaint)
 
         canvas.restoreToCount(saveCount)
+    }
+
+    private fun drawStartDestMarkers(
+        canvas: Canvas,
+        startPt: MapPoint?,
+        destPt: MapPoint?,
+        zoomFactor: Float
+    ) {
+        val textBaselineOffset = -(markerLetterPaint.descent() + markerLetterPaint.ascent()) * 0.5f
+
+        fun drawLabeledDot(
+            point: MapPoint?,
+            outerPaint: Paint,
+            innerPaint: Paint,
+            label: String
+        ) {
+            if (point == null || !point.x.isFinite() || !point.y.isFinite()) return
+            val cx = if (zoomFactor == 1.0f) point.x else zoomX(point.x, zoomFactor)
+            val cy = if (zoomFactor == 1.0f) point.y else zoomY(point.y, zoomFactor)
+            if (cx < -8f || cx > 247f || cy < 47f || cy > 283f) return
+            canvas.drawCircle(cx, cy, 7.5f, outerPaint)
+            canvas.drawCircle(cx, cy, 6.0f, innerPaint)
+            canvas.drawText(label, cx, cy + textBaselineOffset, markerLetterPaint)
+        }
+
+        drawLabeledDot(startPt, startMarkerOuterPaint, startMarkerInnerPaint, "S")
+        drawLabeledDot(destPt, endMarkerOuterPaint, endMarkerInnerPaint, "D")
     }
 
     private fun zoomX(x: Float, zoomFactor: Float): Float =
@@ -554,7 +603,7 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
             reusablePath.lineTo(25.5f, 25f)
             reusablePath.lineTo(18.5f, 25f)
             reusablePath.close()
-            canvas.drawPath(reusablePath, startMarkerInnerPaint)
+            canvas.drawPath(reusablePath, overviewNorthArrowPaint)
             canvas.drawText("N", 22f, 36f, overviewNorthTextPaint)
 
             val title = packet.bannerLabelOverride ?: "ROUTE PREVIEW"

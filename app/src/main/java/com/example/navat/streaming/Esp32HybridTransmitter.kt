@@ -16,6 +16,7 @@ import com.example.navat.MapPacket
 import com.example.navat.navigation.HudRepository
 import com.example.navat.navigation.HybridHudPhase
 import com.example.navat.navigation.HybridLinkStatus
+import com.example.navat.navigation.LiveProjectionScratch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -108,7 +109,9 @@ object Esp32HybridTransmitter {
     private const val KEY_BT_DEVICE_NAME = "esp32_bt_device_name"
     private const val KEY_BT_DEVICE_ADDRESS = "esp32_bt_device_address"
 
+    const val UDP_DSCP_EF_TRAFFIC_CLASS = 0xB8
     private const val STATUS_PUBLISH_INTERVAL_MS = 250L
+    private const val LIVE_STATUS_PUBLISH_INTERVAL_MS = 1_000L
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val frameChannel = Channel<MapPacket>(Channel.CONFLATED)
@@ -138,7 +141,16 @@ object Esp32HybridTransmitter {
     private var activeBtOutputStream: OutputStream? = null
     private var activeBtDeviceAddress: String = ""
     private var activeBtDeviceName: String = ""
+
+    @Volatile
     private var udpSocket: DatagramSocket? = null
+
+    // Reusable zero-allocation packet buffers: liveTxBuffer owned strictly by 30 Hz IO coroutine;
+    // writerTxBuffer protected by udpSendLock for preview/manual updates.
+    private val liveTxBuffer = ByteArray(UdpMapSerializer.MAX_PACKET_BUFFER_BYTES)
+    private val liveTxDatagram = DatagramPacket(liveTxBuffer, UdpMapSerializer.MAX_PACKET_BUFFER_BYTES)
+    private val writerTxBuffer = ByteArray(UdpMapSerializer.MAX_PACKET_BUFFER_BYTES)
+    private val writerTxDatagram = DatagramPacket(writerTxBuffer, UdpMapSerializer.MAX_PACKET_BUFFER_BYTES)
 
     @Volatile
     private var hotspotSsid: String = ""
@@ -182,7 +194,9 @@ object Esp32HybridTransmitter {
     private val sequenceCounter = AtomicInteger(0)
     private val udpTxCount = AtomicLong(0L)
     private val consecutiveUdpErrors = AtomicInteger(0)
-    private val sendTimestampsMs = ArrayDeque<Long>(64)
+    private val fpsSecondEpoch = AtomicLong(0L)
+    private val fpsCurrentSecondCount = AtomicInteger(0)
+    private val fpsLastSecondCount = AtomicInteger(0)
 
     fun buildByePacket(): ByteArray = byteArrayOf(0x42, 0x59, 0x45)
 
@@ -389,9 +403,7 @@ object Esp32HybridTransmitter {
                 cachedAddressIp = null
             }
             consecutiveUdpErrors.set(0)
-            synchronized(sendTimestampsMs) {
-                sendTimestampsMs.clear()
-            }
+            resetFpsCountersLockFree()
         }
         startPhase1Handshake(appCtx)
     }
@@ -646,9 +658,7 @@ object Esp32HybridTransmitter {
                     cachedAddressIp = null
                     consecutiveUdpErrors.set(0)
                     lastPacketBytes = 0
-                    synchronized(sendTimestampsMs) {
-                        sendTimestampsMs.clear()
-                    }
+                    resetFpsCountersLockFree()
                     currentPhase = HybridHudPhase.IDLE
                     currentDetailMessage = ""
                     publishStatus(force = true)
@@ -777,6 +787,63 @@ object Esp32HybridTransmitter {
         if (isDisconnecting || currentPhase != HybridHudPhase.HOTSPOT_UDP_ONLY || esp32Ip.isNullOrBlank()) return
         ensureUdpWriterStarted()
         frameChannel.trySend(packet)
+    }
+
+    fun isUdpStreamingToEsp32(): Boolean {
+        return !isDisconnecting &&
+            currentPhase == HybridHudPhase.HOTSPOT_UDP_ONLY &&
+            !esp32Ip.isNullOrBlank()
+    }
+
+    /**
+     * Lock-free, zero-allocation 30 Hz UDP transmit invoked directly from
+     * [com.example.navat.service.NavigationForegroundService]'s single IO loop.
+     */
+    fun sendLiveScratchOnIo(scratch: LiveProjectionScratch): Boolean {
+        if (isDisconnecting) return false
+        val ip = esp32Ip ?: return false
+        if (currentPhase != HybridHudPhase.HOTSPOT_UDP_ONLY) return false
+
+        val addr = resolveAddress(ip) ?: return false
+        val socket = ensurePhase2SocketOpen() ?: return false
+        if (socket.isClosed) return false
+
+        val seq = sequenceCounter.getAndIncrement() and 0xFFFF
+        val payloadLen = UdpMapSerializer.serializeScratchInto(
+            scratch = scratch,
+            sequenceNumber = seq,
+            callState = HudRepository.callState.value,
+            outBuffer = liveTxBuffer
+        )
+
+        return try {
+            liveTxDatagram.address = addr
+            liveTxDatagram.port = DEFAULT_UDP_PORT
+            liveTxDatagram.setData(liveTxBuffer, 0, payloadLen)
+            socket.send(liveTxDatagram)
+
+            udpTxCount.incrementAndGet()
+            consecutiveUdpErrors.set(0)
+            val nowMs = SystemClock.elapsedRealtime()
+            recordUdpTxTimestampLockFree(nowMs)
+            lastPacketBytes = payloadLen
+            if ((nowMs - lastStatusPublishElapsedMs) >= LIVE_STATUS_PUBLISH_INTERVAL_MS) {
+                publishStatusLockFree(nowMs)
+            }
+            true
+        } catch (_: IOException) {
+            consecutiveUdpErrors.incrementAndGet()
+            if (socket.isClosed) {
+                synchronized(stateLock) {
+                    if (udpSocket === socket) {
+                        udpSocket = null
+                    }
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**
@@ -1191,19 +1258,28 @@ object Esp32HybridTransmitter {
         }
     }
 
+    internal fun createPhase2UdpSocket(): DatagramSocket {
+        // Standard unbound DatagramSocket with reuseAddress = true and DSCP Expedited Forwarding
+        // (0xB8) to prioritize WMM Wi-Fi TX without binding away from cellular/Private DNS.
+        return DatagramSocket(null).apply {
+            reuseAddress = true
+            runCatching { trafficClass = UDP_DSCP_EF_TRAFFIC_CLASS }
+            bind(InetSocketAddress(0))
+        }
+    }
+
     private fun ensurePhase2SocketOpen(): DatagramSocket? {
+        val fast = udpSocket
+        if (fast != null && !fast.isClosed) {
+            return fast
+        }
         synchronized(stateLock) {
             val existing = udpSocket
             if (existing != null && !existing.isClosed) {
                 return existing
             }
-            // Standard unbound DatagramSocket with reuseAddress = true (never bind to TRANSPORT_WIFI
-            // so 4G/5G remains untouched and the phone's hotspot subnet routes directly to esp32Ip).
             return runCatching {
-                DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(0))
-                }.also { udpSocket = it }
+                createPhase2UdpSocket().also { udpSocket = it }
             }.getOrNull()
         }
     }
@@ -1267,9 +1343,7 @@ object Esp32HybridTransmitter {
                     cachedAddressIp = null
                     consecutiveUdpErrors.set(0)
                     lastPacketBytes = 0
-                    synchronized(sendTimestampsMs) {
-                        sendTimestampsMs.clear()
-                    }
+                    resetFpsCountersLockFree()
                     disconnectCooldownUntilElapsedMs =
                         SystemClock.elapsedRealtime() + DISCONNECT_COOLDOWN_MS
                     isDisconnecting = false
@@ -1462,27 +1536,26 @@ object Esp32HybridTransmitter {
             if (socket.isClosed) return
 
             val seq = sequenceCounter.getAndIncrement() and 0xFFFF
-            // Raw little-endian "MP" UDP payload (NO 4-byte Bluetooth framing header)
-            val bytes = UdpMapSerializer.serialize(
+            val payloadLen = UdpMapSerializer.serializeInto(
                 packet = packet,
                 sequenceNumber = seq,
-                callState = HudRepository.callState.value
+                callState = HudRepository.callState.value,
+                outBuffer = writerTxBuffer
             )
 
             try {
-                val datagram = DatagramPacket(bytes, bytes.size, addr, DEFAULT_UDP_PORT)
-                socket.send(datagram)
+                writerTxDatagram.address = addr
+                writerTxDatagram.port = DEFAULT_UDP_PORT
+                writerTxDatagram.setData(writerTxBuffer, 0, payloadLen)
+                socket.send(writerTxDatagram)
 
                 udpTxCount.incrementAndGet()
                 consecutiveUdpErrors.set(0)
                 val nowMs = SystemClock.elapsedRealtime()
-                synchronized(sendTimestampsMs) {
-                    sendTimestampsMs.addLast(nowMs)
-                    pruneOldTimestampsLocked(nowMs)
-                }
-                lastPacketBytes = bytes.size
+                recordUdpTxTimestampLockFree(nowMs)
+                lastPacketBytes = payloadLen
                 if ((nowMs - lastStatusPublishElapsedMs) >= STATUS_PUBLISH_INTERVAL_MS) {
-                    publishStatus(force = false)
+                    publishStatusLockFree(nowMs)
                 }
             } catch (_: IOException) {
                 // Keep HOTSPOT_UDP_ONLY and esp32Ip intact; never trigger Bluetooth reconnect.
@@ -1495,7 +1568,7 @@ object Esp32HybridTransmitter {
                     }
                 }
             } catch (_: Exception) {
-                // Keep 50 Hz loop alive on transient issues.
+                // Keep 30 Hz loop alive on transient issues.
             }
         }
     }
@@ -1549,17 +1622,32 @@ object Esp32HybridTransmitter {
         return manager?.adapter
     }
 
-    private fun refreshRateMetrics(): Int {
-        val nowMs = SystemClock.elapsedRealtime()
-        return synchronized(sendTimestampsMs) {
-            pruneOldTimestampsLocked(nowMs)
-            sendTimestampsMs.size
+    private fun resetFpsCountersLockFree() {
+        fpsSecondEpoch.set(0L)
+        fpsCurrentSecondCount.set(0)
+        fpsLastSecondCount.set(0)
+    }
+
+    private fun recordUdpTxTimestampLockFree(nowMs: Long) {
+        val sec = nowMs / 1_000L
+        val prevSec = fpsSecondEpoch.get()
+        if (sec == prevSec) {
+            fpsCurrentSecondCount.incrementAndGet()
+        } else if (fpsSecondEpoch.compareAndSet(prevSec, sec)) {
+            val finished = fpsCurrentSecondCount.getAndSet(1)
+            fpsLastSecondCount.set(if (sec - prevSec == 1L) finished else 0)
+        } else {
+            fpsCurrentSecondCount.incrementAndGet()
         }
     }
 
-    private fun pruneOldTimestampsLocked(nowMs: Long) {
-        while (sendTimestampsMs.isNotEmpty() && (nowMs - sendTimestampsMs.first()) > 1_000L) {
-            sendTimestampsMs.removeFirst()
+    private fun refreshRateMetrics(): Int {
+        val sec = SystemClock.elapsedRealtime() / 1_000L
+        val epoch = fpsSecondEpoch.get()
+        return when (sec - epoch) {
+            0L -> maxOf(fpsCurrentSecondCount.get(), fpsLastSecondCount.get())
+            1L -> fpsLastSecondCount.get()
+            else -> 0
         }
     }
 
@@ -1568,6 +1656,10 @@ object Esp32HybridTransmitter {
         if (!force && (nowMs - lastStatusPublishElapsedMs) < STATUS_PUBLISH_INTERVAL_MS) {
             return
         }
+        publishStatusLockFree(nowMs)
+    }
+
+    private fun publishStatusLockFree(nowMs: Long) {
         lastStatusPublishElapsedMs = nowMs
         val rate = refreshRateMetrics()
         val updated = HybridLinkStatus(

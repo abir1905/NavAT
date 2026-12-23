@@ -57,20 +57,20 @@ class Esp32BluetoothTransmitterTest {
 
     @Test
     fun framePayload_handlesLargeLengthsAbove255BytesAndIncomingCallAlert() {
-        // 40 bg + 25 rt segments => 12 + 65*8 = 532 bytes (> 255 to verify MSB byte 3!)
+        // 40 bg + 25 rt segments + 15-byte ST trailer => 12 + 65*8 + 15 = 547 bytes (> 255 to verify MSB byte 3!)
         val bg = (0 until 40).map { MapLine(0f, it.toFloat(), 100f, it.toFloat()) }
         val rt = (0 until 25).map { MapLine(120f, it.toFloat(), 120f, (it + 10).toFloat()) }
         val bigPayload = UdpMapSerializer.serialize(
             MapPacket(backgroundStreetLines = bg, activeRouteLines = rt),
             sequenceNumber = 7
         )
-        assertEquals(532, bigPayload.size)
+        assertEquals(547, bigPayload.size)
 
         val framedBig = Esp32BluetoothTransmitter.framePayload(bigPayload)
         assertEquals(0xAA.toByte(), framedBig[0])
         assertEquals(0x55.toByte(), framedBig[1])
-        assertEquals((532 and 0xFF).toByte(), framedBig[2]) // 0x14
-        assertEquals(((532 shr 8) and 0xFF).toByte(), framedBig[3]) // 0x02
+        assertEquals((547 and 0xFF).toByte(), framedBig[2]) // 0x23
+        assertEquals(((547 shr 8) and 0xFF).toByte(), framedBig[3]) // 0x02
 
         // Incoming call alert keeps MP + turn_icon=6 untouched inside 0xAA 0x55 frame
         val callPayload = UdpMapSerializer.serialize(

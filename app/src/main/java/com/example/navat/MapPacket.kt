@@ -38,7 +38,9 @@ data class MapPoint(
  *
  * When [isStaticOverview] is true, [HardwareDisplayPreviewView] renders the static north-up
  * full-route overview (hiding the moving rider arrow, showing start/end markers, alternate
- * routes, and total distance / ETA).
+ * routes, and total distance / ETA). In both static overview and live navigation,
+ * [overviewStartPoint] and [overviewEndPoint] carry the projected Start and Destination screen
+ * coordinates for HUD marker rendering and the `"ST"` trailer.
  */
 data class MapPacket(
     val currentSpeedKmh: Int = 0,

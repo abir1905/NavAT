@@ -1,9 +1,7 @@
 package com.example.navat.navigation
 
 import android.content.Context
-import android.graphics.Color
 import androidx.core.content.edit
-import androidx.core.graphics.toColorInt
 import com.example.navat.MapPacket
 import com.example.navat.maps.GeoPoint
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,11 +77,38 @@ data class HybridLinkStatus(
     val detailMessage: String = ""
 )
 
+const val DEFAULT_ROUTE_COLOR_ARGB: Int = 0xFF00E8FF.toInt()
+
+/** Pure Kotlin `#RRGGBB` / `#AARRGGBB` parser (safe in JVM unit tests without Android Color mocks). */
+fun parseHexColorArgb(hex: String, fallback: Int = DEFAULT_ROUTE_COLOR_ARGB): Int {
+    val clean = hex.trim().removePrefix("#")
+    if (clean.length == 6) {
+        val rgb = clean.toLongOrNull(16) ?: return fallback
+        return (0xFF000000L or rgb).toInt()
+    }
+    if (clean.length == 8) {
+        val argb = clean.toLongOrNull(16) ?: return fallback
+        return argb.toInt()
+    }
+    return fallback
+}
+
+/**
+ * Lock-free immutable snapshot of HUD styling read by the 30 Hz loop and packet serializer.
+ */
+data class LiveDisplayStyle(
+    val mapZoom: Float = 1.0f,
+    val routeWidthPx: Float = 8f,
+    val arrowScale: Float = 1.0f,
+    val routeColorArgb: Int = DEFAULT_ROUTE_COLOR_ARGB
+)
+
 data class RouteColorPreset(
     val name: String,
-    val hex: String
+    val hex: String,
+    val argbInt: Int = parseHexColorArgb(hex)
 ) {
-    fun colorInt(): Int = hex.toColorInt()
+    fun colorInt(): Int = argbInt
 }
 
 /**
@@ -95,7 +120,14 @@ data class HudDisplayConfig(
     val arrowScale: Float = 1.0f,
     val routeColorHex: String = "#00E8FF"
 ) {
-    fun routeColorInt(): Int = runCatching { routeColorHex.toColorInt() }.getOrDefault(Color.CYAN)
+    fun routeColorInt(): Int = parseHexColorArgb(routeColorHex)
+
+    fun toLiveDisplayStyle(): LiveDisplayStyle = LiveDisplayStyle(
+        mapZoom = mapZoom,
+        routeWidthPx = routeLineWidthPx,
+        arrowScale = arrowScale,
+        routeColorArgb = routeColorInt()
+    )
 }
 
 /**
@@ -119,6 +151,8 @@ object HudRepository {
         RouteColorPreset("Magenta", "#FF2E93")
     )
 
+    const val DEFAULT_ROUTE_COLOR_565: Int = 0x075F
+
     val isNavigating = MutableStateFlow(false)
     val latestPacket = MutableStateFlow<MapPacket?>(null)
     val udpStats = MutableStateFlow("Idle")
@@ -127,9 +161,41 @@ object HudRepository {
     val btStats = MutableStateFlow(BtLinkStatus())
     val hybridStatus = MutableStateFlow(HybridLinkStatus())
     val displayConfig = MutableStateFlow(HudDisplayConfig())
+
+    @Volatile
+    var liveMapZoom: Float = 1.0f
+        private set
+
+    @Volatile
+    var liveRouteWidthPx: Float = 8f
+        private set
+
+    @Volatile
+    var liveArrowScale: Float = 1.0f
+        private set
+
+    @Volatile
+    var liveRouteColorArgb: Int = DEFAULT_ROUTE_COLOR_ARGB
+        private set
+
+    @Volatile
+    var liveRouteColor565: Int = DEFAULT_ROUTE_COLOR_565
+        private set
+
+    @Volatile
+    var liveDisplayStyle: LiveDisplayStyle = LiveDisplayStyle()
+        private set
+
     val statusText = MutableStateFlow("")
     val callState = MutableStateFlow(CallAlertState())
     val homeFixResult = MutableStateFlow(HomeFixResult())
+
+    fun argbToRgb565(argb: Int): Int {
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        return ((r and 0xF8) shl 8) or ((g and 0xFC) shl 3) or (b ushr 3)
+    }
 
     fun loadDisplayConfig(context: Context): HudDisplayConfig {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -141,7 +207,7 @@ object HudRepository {
                 ?.takeIf { hex -> ROUTE_COLOR_PRESETS.any { it.hex.equals(hex, ignoreCase = true) } }
                 ?: "#00E8FF"
         )
-        displayConfig.value = loaded
+        publishDisplayConfig(loaded)
         return loaded
     }
 
@@ -160,7 +226,18 @@ object HudRepository {
             putFloat(KEY_ARROW_SCALE, sanitized.arrowScale)
             putString(KEY_ROUTE_COLOR_HEX, sanitized.routeColorHex)
         }
-        displayConfig.value = sanitized
+        publishDisplayConfig(sanitized)
         return sanitized
+    }
+
+    internal fun publishDisplayConfig(config: HudDisplayConfig) {
+        val style = config.toLiveDisplayStyle()
+        liveMapZoom = style.mapZoom
+        liveRouteWidthPx = style.routeWidthPx
+        liveArrowScale = style.arrowScale
+        liveRouteColorArgb = style.routeColorArgb
+        liveRouteColor565 = argbToRgb565(style.routeColorArgb)
+        liveDisplayStyle = style
+        displayConfig.value = config
     }
 }

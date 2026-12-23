@@ -73,7 +73,9 @@ class HeadingFusionEngine {
     var hasValidGpsHeading: Boolean = false
         private set
 
+    @Volatile
     private var hasAnyHeading: Boolean = false
+
     private var lastValidGpsHeadingDeg: Float = 0f
     private var lastFixPoint: GeoPoint? = null
     private var lastFixElapsedMs: Long = 0L
@@ -220,29 +222,27 @@ class HeadingFusionEngine {
     }
 
     /**
-     * Actively updates heading from live compass azimuth (`0..360°`) when speed < 6.0 km/h
+     * Actively updates heading from live compass azimuth (`0..360°`) lock-free when speed < 6.0 km/h
      * using shortest-arc circular smoothing (`alpha = 0.38f`) and a `0.5°` deadband.
      * Ignored when riding at or above 6.0 km/h so magnets/electrical noise cannot scramble heading.
      */
     fun onCompassAzimuth(azimuthDeg: Float): Float {
-        synchronized(lock) {
-            if (smoothedSpeedKmh >= GPS_HEADING_SPEED_THRESHOLD_KMH) {
-                return currentHeadingDeg
-            }
-            val target = normalizeDegrees(azimuthDeg)
-            if (!hasAnyHeading) {
-                hasAnyHeading = true
-                currentHeadingDeg = target
-                return currentHeadingDeg
-            }
-            val delta = shortestArcDeltaDeg(currentHeadingDeg, target)
-            if (abs(delta) < COMPASS_DEADBAND_DEG) {
-                return currentHeadingDeg
-            }
-            currentHeadingDeg = normalizeDegrees(
-                currentHeadingDeg + delta * COMPASS_HEADING_SMOOTHING_ALPHA
-            )
+        if (smoothedSpeedKmh >= GPS_HEADING_SPEED_THRESHOLD_KMH) {
             return currentHeadingDeg
         }
+        val target = normalizeDegrees(azimuthDeg)
+        if (!hasAnyHeading) {
+            hasAnyHeading = true
+            currentHeadingDeg = target
+            return target
+        }
+        val current = currentHeadingDeg
+        val delta = shortestArcDeltaDeg(current, target)
+        if (abs(delta) < COMPASS_DEADBAND_DEG) {
+            return current
+        }
+        val updated = normalizeDegrees(current + delta * COMPASS_HEADING_SMOOTHING_ALPHA)
+        currentHeadingDeg = updated
+        return updated
     }
 }

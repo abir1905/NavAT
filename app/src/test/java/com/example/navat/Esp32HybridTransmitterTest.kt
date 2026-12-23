@@ -257,4 +257,18 @@ class Esp32HybridTransmitterTest {
     fun bluetoothActive_defaultsToFalseBeforeHandshake() {
         assertFalse(Esp32HybridTransmitter.isBluetoothActive())
     }
+
+    @Test
+    fun phase2UdpSocket_setsLowLatencyDscpConstantAndBindsCleanly() {
+        assertEquals(0xB8, Esp32HybridTransmitter.UDP_DSCP_EF_TRAFFIC_CLASS)
+        val socket = Esp32HybridTransmitter.createPhase2UdpSocket()
+        try {
+            assertFalse(socket.isClosed)
+            assertTrue(socket.isBound)
+            assertTrue(socket.reuseAddress)
+            assertTrue(socket.localPort > 0)
+        } finally {
+            socket.close()
+        }
+    }
 }

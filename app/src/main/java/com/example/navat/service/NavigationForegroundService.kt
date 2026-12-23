@@ -45,6 +45,7 @@ import com.example.navat.navigation.HeadingFusionEngine
 import com.example.navat.navigation.HomeFixResult
 import com.example.navat.navigation.HudRepository
 import com.example.navat.navigation.LiveNavigationTelemetry
+import com.example.navat.navigation.LiveProjectionScratch
 import com.example.navat.navigation.LiveTileFetchCoordinator
 import com.example.navat.navigation.LocalRoadTileCache
 import com.example.navat.navigation.NavigationLiveState
@@ -80,7 +81,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.yield
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -111,6 +111,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
         const val EXTRA_HOME_REQUEST_ID = "extra_home_request_id"
 
         private const val LOCK_DIAG_TAG = "NavAT_LOCK"
+        private const val PERF_LOG_TAG = "NavAT_PERF"
         private const val TILE_LOG_TAG = "NavAT_TILE"
         private const val CHANNEL_ID = "navat_navigation_channel"
         private const val NOTIFICATION_ID = 240320
@@ -119,6 +120,8 @@ class NavigationForegroundService : Service(), SensorEventListener {
         private const val LOOP_PERIOD_MS = 33L // ~30 Hz fixed-rate pacing
         private const val NO_COMPASS_AZIMUTH_BITS = -1
         private const val DIAG_LOG_INTERVAL_MS = 1_000L
+        private const val UI_STATUS_INTERVAL_STREAMING_MS = 1_000L
+        private const val UI_STATUS_INTERVAL_SIMULATOR_MS = 500L
         private const val TILE_POLL_INTERVAL_MS = 1_500L
         private const val GPS_WAKE_THRESHOLD_METERS = 50.0
         private const val GPS_INTERVAL_MS = 1_000L // 1 Hz hardware GNSS cadence
@@ -192,6 +195,12 @@ class NavigationForegroundService : Service(), SensorEventListener {
     private val latestLocationSnapshot = AtomicReference<NavLocationSnapshot?>(null)
     private val roadSnapshotRef = AtomicReference<List<RoadPolyline>>(emptyList())
     private val lastVisibleBgSegsCount = AtomicInteger(0)
+    private val lastPerfWaysTotal = AtomicInteger(0)
+    private val lastPerfWaysCulled = AtomicInteger(0)
+    private val perfProjCount = AtomicInteger(0)
+    private val perfProjTotalNs = AtomicLong(0L)
+    private val perfProjMaxNs = AtomicLong(0L)
+    private val liveProjectionScratch = LiveProjectionScratch()
     private val tileWakeSignal = Channel<Unit>(Channel.CONFLATED)
     private val tileCoordinator = LiveTileFetchCoordinator()
     private val localTileCache: LocalRoadTileCache by lazy {
@@ -253,6 +262,8 @@ class NavigationForegroundService : Service(), SensorEventListener {
     private val orientationAngles = FloatArray(3)
 
     private var lastNotificationUpdateMs = 0L
+    private var lastTelemetryPublishElapsedMs = 0L
+    private var lastPublishedRecoveryMode: RecoveryMode? = null
 
     private val fusedLocationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
@@ -375,6 +386,13 @@ class NavigationForegroundService : Service(), SensorEventListener {
         lastWakeGpsPos = null
         roadSnapshotRef.set(emptyList())
         lastVisibleBgSegsCount.set(0)
+        lastPerfWaysTotal.set(0)
+        lastPerfWaysCulled.set(0)
+        perfProjCount.set(0)
+        perfProjTotalNs.set(0L)
+        perfProjMaxNs.set(0L)
+        lastTelemetryPublishElapsedMs = 0L
+        lastPublishedRecoveryMode = null
         registerConnectivityMonitor()
 
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -838,17 +856,16 @@ class NavigationForegroundService : Service(), SensorEventListener {
             runCatching {
                 runProjectionTick()
             }
-            nextTickElapsedMs += LOOP_PERIOD_MS
+            val nextDeadlineMs = nextTickElapsedMs + LOOP_PERIOD_MS
             val nowMs = SystemClock.elapsedRealtime()
-            val sleepMs = nextTickElapsedMs - nowMs
+            val sleepMs = nextDeadlineMs - nowMs
             if (sleepMs > 0L) {
+                nextTickElapsedMs = nextDeadlineMs
                 delay(sleepMs)
             } else {
-                // Re-anchor instead of bursting catch-up frames into the hotspot Wi-Fi queue.
-                if (sleepMs < -LOOP_PERIOD_MS) {
-                    nextTickElapsedMs = nowMs
-                }
-                yield()
+                // Tick ran late: advance next deadline cleanly to now + 33 ms instead of bursting.
+                nextTickElapsedMs = nowMs + LOOP_PERIOD_MS
+                delay(LOOP_PERIOD_MS)
             }
         }
     }
@@ -856,7 +873,12 @@ class NavigationForegroundService : Service(), SensorEventListener {
     private fun startLockDiagnosticLoop() {
         diagnosticJob?.cancel()
         diagnosticJob = serviceScope.launch {
+            var prevUdpTxCount = Esp32HybridTransmitter.getUdpTxCount()
+            var prevCompassCount = compassEventCount.get()
             while (isActive && isNavigationActive) {
+                delay(DIAG_LOG_INTERVAL_MS)
+                if (!isActive || !isNavigationActive) break
+
                 val nowMs = SystemClock.elapsedRealtime()
                 val gpsAgeMs = if (lastValidLocationFixElapsedMs > 0L) {
                     (nowMs - lastValidLocationFixElapsedMs).coerceAtLeast(0L)
@@ -864,21 +886,50 @@ class NavigationForegroundService : Service(), SensorEventListener {
                     -1L
                 }
                 val wakeHeld = synchronized(wakeLockLock) { wakeLock?.isHeld == true }
+
+                val curTxCount = Esp32HybridTransmitter.getUdpTxCount()
+                val txFps = (curTxCount - prevUdpTxCount).coerceAtLeast(0L).toInt()
+                prevUdpTxCount = curTxCount
+
+                val curCompassCount = compassEventCount.get()
+                val compassHz = (curCompassCount - prevCompassCount).coerceAtLeast(0L).toInt()
+                prevCompassCount = curCompassCount
+
+                val projCount = perfProjCount.getAndSet(0)
+                val projTotalNs = perfProjTotalNs.getAndSet(0L)
+                val projMaxNs = perfProjMaxNs.getAndSet(0L)
+                val projAvgMs = if (projCount > 0) (projTotalNs.toDouble() / projCount) / 1_000_000.0 else 0.0
+                val projMaxMs = projMaxNs.toDouble() / 1_000_000.0
+
                 Log.d(
                     LOCK_DIAG_TAG,
                     String.format(
                         Locale.US,
                         "gpsAgeMs=%d compassCount=%d heading=%.1f udpTxCount=%d btActive=%b wakeHeld=%b ip=%s",
                         gpsAgeMs,
-                        compassEventCount.get(),
+                        curCompassCount,
                         currentHeadingDeg,
-                        Esp32HybridTransmitter.getUdpTxCount(),
+                        curTxCount,
                         Esp32HybridTransmitter.isBluetoothActive(),
                         wakeHeld,
                         Esp32HybridTransmitter.getEsp32Ip() ?: "none"
                     )
                 )
-                delay(DIAG_LOG_INTERVAL_MS)
+                Log.i(
+                    PERF_LOG_TAG,
+                    String.format(
+                        Locale.US,
+                        "txFps=%d projAvgMs=%.2f projMaxMs=%.2f compassHz=%d heading=%.1f waysTotal=%d waysCulled=%d bgSent=%d",
+                        txFps,
+                        projAvgMs,
+                        projMaxMs,
+                        compassHz,
+                        currentHeadingDeg,
+                        lastPerfWaysTotal.get(),
+                        lastPerfWaysCulled.get(),
+                        lastVisibleBgSegsCount.get()
+                    )
+                )
             }
         }
     }
@@ -893,7 +944,6 @@ class NavigationForegroundService : Service(), SensorEventListener {
         val online = isValidatedOnline.get()
         val roadPolylines = roadSnapshotRef.get()
         val polyline = routePolyline
-        val maneuvers = routeManeuvers
 
         val rawCompassBits = latestRawCompassAzimuthBits.get()
         if (rawCompassBits != NO_COMPASS_AZIMUTH_BITS) {
@@ -943,78 +993,113 @@ class NavigationForegroundService : Service(), SensorEventListener {
             null
         }
 
-        val (packet, _) = RoadProjector.projectLiveFrame(
+        val projStartNs = System.nanoTime()
+        RoadProjector.projectLiveIntoScratch(
             riderPosition = pos,
             compassHeadingDeg = heading,
             speedKmh = speed,
             routePolyline = polyline,
-            routeManeuvers = maneuvers,
             roadPolylines = roadPolylines,
+            precomputedProgress = progress,
             recoveryMatch = nearestRoad,
             isOfflineRecoveryActive = recovery.shouldPointToNearestRoad,
-            precomputedProgress = progress,
-            mapZoom = HudRepository.displayConfig.value.mapZoom
+            mapZoom = HudRepository.liveMapZoom,
+            scratch = liveProjectionScratch
         )
+        val projElapsedNs = (System.nanoTime() - projStartNs).coerceAtLeast(0L)
+        perfProjCount.incrementAndGet()
+        perfProjTotalNs.addAndGet(projElapsedNs)
+        var prevMax = perfProjMaxNs.get()
+        while (projElapsedNs > prevMax) {
+            if (perfProjMaxNs.compareAndSet(prevMax, projElapsedNs)) break
+            prevMax = perfProjMaxNs.get()
+        }
 
-        lastVisibleBgSegsCount.set(packet.backgroundStreetLines.size)
-        Esp32HybridTransmitter.sendHudFrameOnIo(packet)
-        HudRepository.latestPacket.value = packet
+        lastVisibleBgSegsCount.set(liveProjectionScratch.outBgCount)
+        lastPerfWaysTotal.set(liveProjectionScratch.outWaysTotal)
+        lastPerfWaysCulled.set(liveProjectionScratch.outWaysCulled)
 
-        val legLabel = "Route"
-        val statusMsg = if (isLocationSignalLost) {
-            "Location signal lost — check location permission and GPS settings"
+        val streamingToEsp32 = Esp32HybridTransmitter.isUdpStreamingToEsp32()
+        if (streamingToEsp32) {
+            Esp32HybridTransmitter.sendLiveScratchOnIo(liveProjectionScratch)
+        }
+
+        // Publish packet for in-app Simulator ONLY when NOT actively streaming to ESP32;
+        // throttle heavy String.format UI status & notification updates off the 30 Hz critical path.
+        val uiIntervalMs = if (streamingToEsp32) {
+            UI_STATUS_INTERVAL_STREAMING_MS
         } else {
-            when (recovery.mode) {
-                RecoveryMode.ON_ROUTE -> if (online) {
-                    String.format(
-                        Locale.US,
-                        "Nav (%s) • Live • Online Tiles (%d segs) • Hdg %.0f°",
-                        destinationName,
-                        packet.backgroundStreetLines.size,
-                        heading
-                    )
+            UI_STATUS_INTERVAL_SIMULATOR_MS
+        }
+        val modeChanged = recovery.mode != lastPublishedRecoveryMode
+        val shouldPublishUiStatus =
+            modeChanged || (nowMs - lastTelemetryPublishElapsedMs) >= uiIntervalMs
+
+        if (!streamingToEsp32 || shouldPublishUiStatus) {
+            val packet = liveProjectionScratch.toMapPacket()
+            if (!streamingToEsp32) {
+                HudRepository.latestPacket.value = packet
+            }
+            if (shouldPublishUiStatus) {
+                lastTelemetryPublishElapsedMs = nowMs
+                lastPublishedRecoveryMode = recovery.mode
+                val legLabel = "Route"
+                val statusMsg = if (isLocationSignalLost) {
+                    "Location signal lost — check location permission and GPS settings"
                 } else {
-                    String.format(
-                        Locale.US,
-                        "Nav (%s) • Live • Offline Cache (%d segs) • Hdg %.0f°",
-                        destinationName,
-                        packet.backgroundStreetLines.size,
-                        heading
-                    )
+                    when (recovery.mode) {
+                        RecoveryMode.ON_ROUTE -> if (online) {
+                            String.format(
+                                Locale.US,
+                                "Nav (%s) • Live • Online Tiles (%d segs) • Hdg %.0f°",
+                                destinationName,
+                                liveProjectionScratch.outBgCount,
+                                heading
+                            )
+                        } else {
+                            String.format(
+                                Locale.US,
+                                "Nav (%s) • Live • Offline Cache (%d segs) • Hdg %.0f°",
+                                destinationName,
+                                liveProjectionScratch.outBgCount,
+                                heading
+                            )
+                        }
+                        RecoveryMode.OFF_ROUTE_GRACE_PERIOD -> String.format(
+                            Locale.US,
+                            "Off-route %.0fm (%.1fs)…",
+                            progress.distanceToRouteMeters,
+                            recovery.offRouteDurationMs / 1000.0
+                        )
+                        RecoveryMode.REROUTING_ONLINE -> String.format(
+                            Locale.US,
+                            "Off-route %.0fm • Online rerouting silently…",
+                            progress.distanceToRouteMeters
+                        )
+                        RecoveryMode.OFFLINE_POINT_TO_NEAREST_ROAD -> String.format(
+                            Locale.US,
+                            "Offline off-route (%.0fm) • Arrow pointing to nearest saved road (%dm)",
+                            progress.distanceToRouteMeters,
+                            packet.distanceToNextTurnMeters
+                        )
+                    }
                 }
-                RecoveryMode.OFF_ROUTE_GRACE_PERIOD -> String.format(
-                    Locale.US,
-                    "Off-route %.0fm (%.1fs)…",
-                    progress.distanceToRouteMeters,
-                    recovery.offRouteDurationMs / 1000.0
-                )
-                RecoveryMode.REROUTING_ONLINE -> String.format(
-                    Locale.US,
-                    "Off-route %.0fm • Online rerouting silently…",
-                    progress.distanceToRouteMeters
-                )
-                RecoveryMode.OFFLINE_POINT_TO_NEAREST_ROAD -> String.format(
-                    Locale.US,
-                    "Offline off-route (%.0fm) • Arrow pointing to nearest saved road (%dm)",
-                    progress.distanceToRouteMeters,
-                    packet.distanceToNextTurnMeters
+
+                NavigationLiveState.publish(
+                    LiveNavigationTelemetry(
+                        isRunning = true,
+                        tripId = tripId,
+                        legLabel = legLabel,
+                        compassHeadingDeg = heading,
+                        speedKmh = speed,
+                        distanceToRouteMeters = progress.distanceToRouteMeters,
+                        recoveryMode = recovery.mode,
+                        statusText = statusMsg,
+                        latestPacket = packet
+                    )
                 )
             }
         }
-
-        NavigationLiveState.publish(
-            LiveNavigationTelemetry(
-                isRunning = true,
-                tripId = tripId,
-                legLabel = legLabel,
-                compassHeadingDeg = heading,
-                speedKmh = speed,
-                distanceToRouteMeters = progress.distanceToRouteMeters,
-                recoveryMode = recovery.mode,
-                statusText = statusMsg,
-                latestPacket = packet
-            )
-        )
 
         val sysNowMs = SystemClock.elapsedRealtime()
         if (sysNowMs - lastNotificationUpdateMs >= 1_000L) {
@@ -1023,15 +1108,15 @@ class NavigationForegroundService : Service(), SensorEventListener {
             val notifSummary = when {
                 currentCall.isRinging -> "Incoming call: ${currentCall.callerLabel}"
                 isLocationSignalLost -> "Location signal lost — check location permission and GPS settings"
-                packet.recoveryBearingDeg != null ->
-                    "${speed} km/h • Rejoin saved road (${packet.distanceToNextTurnMeters} m)"
+                liveProjectionScratch.outRecoveryBearingDeg != null ->
+                    "${speed} km/h • Rejoin saved road (${liveProjectionScratch.outTurnDistanceMeters} m)"
                 else -> String.format(
                     Locale.US,
                     "%d km/h • %s in %d m • %.1f km left",
                     speed,
-                    packet.turnArrowType.label,
-                    packet.distanceToNextTurnMeters,
-                    packet.totalRemainingDistanceKm
+                    liveProjectionScratch.outTurnArrowType.label,
+                    liveProjectionScratch.outTurnDistanceMeters,
+                    liveProjectionScratch.outTotalRemainingDistanceKm
                 )
             }
             notificationManager.notify(NOTIFICATION_ID, buildNotification(notifSummary))
