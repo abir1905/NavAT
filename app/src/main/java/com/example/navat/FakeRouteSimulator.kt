@@ -369,3 +369,131 @@ class FakeRouteSimulator {
         return streets
     }
 }
+
+/**
+ * Animates playback along a downloaded one-way [com.example.navat.data.LoadedTripLegData] route,
+ * projecting smoothed heading, upcoming turn countdowns, remaining distance, and optional cached
+ * surrounding streets through [com.example.navat.navigation.RoadProjector].
+ */
+class DownloadedRoutePreviewPlayer(
+    polyline: List<com.example.navat.maps.GeoPoint>,
+    private val maneuvers: List<com.example.navat.navigation.StoredManeuver>
+) {
+    private val precomputed =
+        com.example.navat.navigation.PrecomputedRoute.from(polyline, maneuvers)
+    private val progressTracker = com.example.navat.navigation.RouteProgressTracker(precomputed)
+    private val totalMeters = precomputed.totalRouteMeters.coerceAtLeast(1.0)
+    private val playbackSpeedMps: Double = (totalMeters / 45.0).coerceIn(18.0, 90.0)
+
+    var currentDistanceMeters: Double = 0.0
+        private set
+
+    private var smoothedHeadingDeg: Float = 0f
+    private var hasInitializedHeading = false
+
+    val currentPosition: com.example.navat.maps.GeoPoint
+        get() = sampleGeoPointAt(currentDistanceMeters)
+
+    fun reset() {
+        currentDistanceMeters = 0.0
+        hasInitializedHeading = false
+        progressTracker.setRoute(precomputed)
+    }
+
+    fun step(
+        deltaSeconds: Float,
+        mapZoom: Float,
+        nearbyRoads: List<com.example.navat.maps.OsmRoadSegment> = emptyList()
+    ): MapPacket {
+        val dt = deltaSeconds.coerceIn(0f, 0.25f).toDouble()
+        val nextDist = currentDistanceMeters + playbackSpeedMps * dt
+        if (nextDist >= totalMeters) {
+            currentDistanceMeters = nextDist % totalMeters
+            progressTracker.setRoute(precomputed)
+        } else {
+            currentDistanceMeters = nextDist
+        }
+        return buildPacketAtCurrent(mapZoom, nearbyRoads)
+    }
+
+    fun buildPacketAtCurrent(
+        mapZoom: Float,
+        nearbyRoads: List<com.example.navat.maps.OsmRoadSegment> = emptyList()
+    ): MapPacket {
+        val polyline = precomputed.polyline
+        if (polyline.size < 2) return MapPacket(bakedZoom = mapZoom.coerceIn(0.4f, 3.0f))
+
+        val rider = sampleGeoPointAt(currentDistanceMeters)
+        val lookAheadDist = (currentDistanceMeters + 22.0).coerceAtMost(totalMeters)
+        val ahead = sampleGeoPointAt(lookAheadDist)
+        val targetHeading = if (
+            com.example.navat.maps.OverpassRoadClient.haversineMeters(rider, ahead) >= 1.0
+        ) {
+            com.example.navat.navigation.HeadingFusionEngine.bearingDegrees(rider, ahead)
+        } else if (hasInitializedHeading) {
+            smoothedHeadingDeg
+        } else {
+            0f
+        }
+
+        smoothedHeadingDeg = if (!hasInitializedHeading) {
+            hasInitializedHeading = true
+            targetHeading
+        } else {
+            com.example.navat.navigation.HeadingFusionEngine.interpolateHeadingDeg(
+                currentDeg = smoothedHeadingDeg,
+                targetDeg = targetHeading,
+                alpha = 0.22f
+            )
+        }
+
+        val match = progressTracker.updateProgress(rider)
+        val speedKmh = when {
+            match.distToNextTurnMeters < 40 -> 24
+            match.distToNextTurnMeters < 110 -> 34
+            else -> 44
+        }
+
+        val (packet, _) = com.example.navat.navigation.RoadProjector.projectFrame(
+            riderPosition = rider,
+            compassHeadingDeg = smoothedHeadingDeg,
+            speedKmh = speedKmh,
+            routePolyline = polyline,
+            routeManeuvers = maneuvers,
+            nearbyRoadSegments = nearbyRoads,
+            precomputedProgress = match,
+            mapZoom = mapZoom
+        )
+        return packet
+    }
+
+    private fun sampleGeoPointAt(distanceMeters: Double): com.example.navat.maps.GeoPoint {
+        val poly = precomputed.polyline
+        val cum = precomputed.cumDist
+        if (poly.isEmpty()) return com.example.navat.maps.GeoPoint(0.0, 0.0)
+        if (poly.size == 1) return poly.first()
+
+        val clamped = distanceMeters.coerceIn(0.0, cum.last())
+        var lo = 0
+        var hi = cum.size - 2
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (clamped >= cum[mid] && clamped <= cum[mid + 1]) {
+                val segLen = (cum[mid + 1] - cum[mid]).coerceAtLeast(1e-6)
+                val t = ((clamped - cum[mid]) / segLen).coerceIn(0.0, 1.0)
+                val a = poly[mid]
+                val b = poly[mid + 1]
+                return com.example.navat.maps.GeoPoint(
+                    lat = a.lat + (b.lat - a.lat) * t,
+                    lng = a.lng + (b.lng - a.lng) * t
+                )
+            } else if (clamped < cum[mid]) {
+                hi = mid - 1
+            } else {
+                lo = mid + 1
+            }
+        }
+        return poly.last()
+    }
+}
+

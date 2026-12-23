@@ -11,7 +11,9 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.View
+import androidx.core.graphics.toColorInt
 import com.example.navat.navigation.CallAlertState
+import com.example.navat.navigation.HudDisplayConfig
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -54,6 +56,8 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
         const val DEFAULT_GREY_LINE_PX = 3f
         const val DEFAULT_CYAN_LINE_PX = 8f
         const val DEFAULT_MAP_ZOOM = 1.0f
+        const val DEFAULT_ARROW_SCALE = 1.0f
+        val DEFAULT_ROUTE_COLOR = "#00E8FF".toColorInt()
 
         const val TURN_DISTANCE_TEXT_PX = 26f
         const val TURN_LABEL_TEXT_PX = 11f
@@ -116,6 +120,34 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
             }
         }
 
+    var riderArrowScale: Float = DEFAULT_ARROW_SCALE
+        set(value) {
+            val clamped = value.coerceIn(0.6f, 2.0f)
+            if (field != clamped) {
+                field = clamped
+                rebuildRiderPath()
+                dirtyBuffer = true
+                invalidate()
+            }
+        }
+
+    var routeLineColor: Int = DEFAULT_ROUTE_COLOR
+        set(value) {
+            if (field != value) {
+                field = value
+                routePaint.color = value
+                dirtyBuffer = true
+                invalidate()
+            }
+        }
+
+    fun applyDisplayConfig(config: HudDisplayConfig) {
+        mapZoom = config.mapZoom
+        cyanLineThicknessPx = config.routeLineWidthPx
+        riderArrowScale = config.arrowScale
+        routeLineColor = config.routeColorInt()
+    }
+
     // Exact 240 x 320 hardware pixel buffer.
     private val pixelBuffer: Bitmap = Bitmap.createBitmap(
         DISPLAY_WIDTH_PX,
@@ -148,11 +180,47 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
         strokeJoin = Paint.Join.ROUND
     }
 
+    private val overviewRoadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(72, 82, 96)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val alternateRoutePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(88, 126, 162)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
     private val routePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.CYAN
+        color = DEFAULT_ROUTE_COLOR
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
+    }
+
+    private val startMarkerOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+
+    private val startMarkerInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(33, 150, 243)
+        style = Paint.Style.FILL
+    }
+
+    private val endMarkerOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+
+    private val endMarkerInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 87, 34)
+        style = Paint.Style.FILL
     }
 
     private val riderFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -167,12 +235,21 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
         strokeJoin = Paint.Join.ROUND
     }
 
-    private val riderPath = Path().apply {
-        moveTo(RIDER_ANCHOR_X_PX, RIDER_ANCHOR_Y_PX - 12f)
-        lineTo(RIDER_ANCHOR_X_PX + 10f, RIDER_ANCHOR_Y_PX + 10f)
-        lineTo(RIDER_ANCHOR_X_PX, RIDER_ANCHOR_Y_PX + 4f)
-        lineTo(RIDER_ANCHOR_X_PX - 10f, RIDER_ANCHOR_Y_PX + 10f)
-        close()
+    private val riderPath = Path()
+
+    init {
+        rebuildRiderPath()
+    }
+
+    private fun rebuildRiderPath() {
+        val s = riderArrowScale
+        riderPath.reset()
+        riderPath.moveTo(RIDER_ANCHOR_X_PX, RIDER_ANCHOR_Y_PX - 12f * s)
+        riderPath.lineTo(RIDER_ANCHOR_X_PX + 10f * s, RIDER_ANCHOR_Y_PX + 10f * s)
+        riderPath.lineTo(RIDER_ANCHOR_X_PX, RIDER_ANCHOR_Y_PX + 4f * s)
+        riderPath.lineTo(RIDER_ANCHOR_X_PX - 10f * s, RIDER_ANCHOR_Y_PX + 10f * s)
+        riderPath.close()
+        riderOutlinePaint.strokeWidth = (2f * s).coerceIn(1.5f, 3.5f)
     }
 
     private val hudBackgroundPaint = Paint().apply {
@@ -215,6 +292,43 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
         color = Color.WHITE
         textSize = BOTTOM_VALUE_TEXT_PX
         typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val overviewTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 15.5f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val overviewSubtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(152, 168, 184)
+        textSize = 11.5f
+        typeface = Typeface.DEFAULT
+    }
+
+    private val overviewNorthPillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(34, 44, 58)
+        style = Paint.Style.FILL
+    }
+
+    private val overviewNorthTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 10f
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+    }
+
+    private val overviewBottomLeftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 17f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private val overviewBottomRightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.CYAN
+        textSize = 16f
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.RIGHT
     }
 
     private val bottomRemainingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -355,13 +469,45 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
         val saveCount = canvas.save()
         canvas.clipRect(mapClipRect)
 
+        if (packet.isStaticOverview) {
+            for (line in packet.backgroundStreetLines) {
+                canvas.drawLine(line.startX, line.startY, line.endX, line.endY, overviewRoadPaint)
+            }
+
+            for (line in packet.alternateRouteLines) {
+                canvas.drawLine(line.startX, line.startY, line.endX, line.endY, alternateRoutePaint)
+            }
+
+            routePaint.strokeWidth = (cyanLineThicknessPx * 0.6f).coerceIn(2.5f, 7f)
+            for (line in packet.activeRouteLines) {
+                canvas.drawLine(line.startX, line.startY, line.endX, line.endY, routePaint)
+            }
+
+            packet.overviewStartPoint?.let { start ->
+                canvas.drawCircle(start.x, start.y, 5.5f, startMarkerOuterPaint)
+                canvas.drawCircle(start.x, start.y, 3.5f, startMarkerInnerPaint)
+            }
+
+            packet.overviewEndPoint?.let { end ->
+                canvas.drawCircle(end.x, end.y, 6.0f, endMarkerOuterPaint)
+                canvas.drawCircle(end.x, end.y, 4.0f, endMarkerInnerPaint)
+            }
+
+            canvas.restoreToCount(saveCount)
+            return
+        }
+
+        // If coordinates were already projected at packet.bakedZoom (e.g. for ESP32 stream),
+        // only apply any residual delta so we never double-zoom on the simulated canvas.
+        val effectiveZoom = (mapZoom / packet.bakedZoom.coerceIn(0.4f, 3.0f)).coerceIn(0.25f, 4.0f)
+
         streetPaint.strokeWidth = greyLineThicknessPx
         for (line in packet.backgroundStreetLines) {
             canvas.drawLine(
-                zoomX(line.startX),
-                zoomY(line.startY),
-                zoomX(line.endX),
-                zoomY(line.endY),
+                zoomX(line.startX, effectiveZoom),
+                zoomY(line.startY, effectiveZoom),
+                zoomX(line.endX, effectiveZoom),
+                zoomY(line.endY, effectiveZoom),
                 streetPaint
             )
         }
@@ -369,10 +515,10 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
         routePaint.strokeWidth = cyanLineThicknessPx
         for (line in packet.activeRouteLines) {
             canvas.drawLine(
-                zoomX(line.startX),
-                zoomY(line.startY),
-                zoomX(line.endX),
-                zoomY(line.endY),
+                zoomX(line.startX, effectiveZoom),
+                zoomY(line.startY, effectiveZoom),
+                zoomX(line.endX, effectiveZoom),
+                zoomY(line.endY, effectiveZoom),
                 routePaint
             )
         }
@@ -384,9 +530,11 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
         canvas.restoreToCount(saveCount)
     }
 
-    private fun zoomX(x: Float): Float = RIDER_ANCHOR_X_PX + (x - RIDER_ANCHOR_X_PX) * mapZoom
+    private fun zoomX(x: Float, zoomFactor: Float): Float =
+        RIDER_ANCHOR_X_PX + (x - RIDER_ANCHOR_X_PX) * zoomFactor
 
-    private fun zoomY(y: Float): Float = RIDER_ANCHOR_Y_PX + (y - RIDER_ANCHOR_Y_PX) * mapZoom
+    private fun zoomY(y: Float, zoomFactor: Float): Float =
+        RIDER_ANCHOR_Y_PX + (y - RIDER_ANCHOR_Y_PX) * zoomFactor
 
     private fun drawTopBanner(canvas: Canvas, packet: MapPacket) {
         canvas.drawRect(0f, 0f, DISPLAY_WIDTH_PX.toFloat(), TOP_BANNER_HEIGHT_PX, hudBackgroundPaint)
@@ -397,6 +545,26 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
             TOP_BANNER_HEIGHT_PX - 0.5f,
             hudDividerPaint
         )
+
+        if (packet.isStaticOverview) {
+            // Compact North-Up badge on the left
+            canvas.drawCircle(22f, 28f, 12f, overviewNorthPillPaint)
+            reusablePath.reset()
+            reusablePath.moveTo(22f, 18f)
+            reusablePath.lineTo(25.5f, 25f)
+            reusablePath.lineTo(18.5f, 25f)
+            reusablePath.close()
+            canvas.drawPath(reusablePath, startMarkerInnerPaint)
+            canvas.drawText("N", 22f, 36f, overviewNorthTextPaint)
+
+            val title = packet.bannerLabelOverride ?: "ROUTE PREVIEW"
+            canvas.drawText(title, 42f, 25f, overviewTitlePaint)
+
+            val subtitleRaw = packet.overviewSubtitle?.trim().orEmpty().ifEmpty { "Full Route Overview" }
+            val subtitle = ellipsizeToWidth(subtitleRaw, overviewSubtitlePaint, DISPLAY_WIDTH_PX - 52f)
+            canvas.drawText(subtitle, 42f, 43f, overviewSubtitlePaint)
+            return
+        }
 
         val recoveryBearing = packet.recoveryBearingDeg
         if (recoveryBearing != null) {
@@ -499,6 +667,18 @@ class HardwareDisplayPreviewView @JvmOverloads constructor(
         canvas.drawLine(0f, topY + 0.5f, DISPLAY_WIDTH_PX.toFloat(), topY + 0.5f, hudDividerPaint)
 
         val baselineY = topY + 29f
+
+        if (packet.isStaticOverview) {
+            val distText = packet.overviewDistanceText
+                ?: String.format(Locale.US, "%.1f km", packet.totalRemainingDistanceKm)
+            canvas.drawText(distText, 10f, baselineY, overviewBottomLeftPaint)
+
+            val etaText = packet.overviewDurationText?.takeIf { it.isNotBlank() }?.let { "~$it" }
+            if (etaText != null) {
+                canvas.drawText(etaText, DISPLAY_WIDTH_PX - 10f, baselineY, overviewBottomRightPaint)
+            }
+            return
+        }
 
         // Left: current speed + km/h
         val speedValue = "${packet.currentSpeedKmh}"

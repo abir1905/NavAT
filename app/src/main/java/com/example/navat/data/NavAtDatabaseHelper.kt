@@ -16,7 +16,7 @@ class NavAtDatabaseHelper(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         const val DATABASE_NAME = "navat_offline.db"
-        const val DATABASE_VERSION = 1
+        const val DATABASE_VERSION = 2
 
         const val TABLE_TRIPS = "trips"
         const val TABLE_ROUTE_POINTS = "route_points"
@@ -42,6 +42,7 @@ class NavAtDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 dest_lng REAL NOT NULL,
                 outbound_distance_m REAL NOT NULL,
                 return_distance_m REAL NOT NULL,
+                duration_seconds REAL NOT NULL DEFAULT 0,
                 buffer_meters INTEGER NOT NULL,
                 created_at_ms INTEGER NOT NULL
             )
@@ -107,6 +108,10 @@ class NavAtDatabaseHelper(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE $TABLE_TRIPS ADD COLUMN duration_seconds REAL NOT NULL DEFAULT 0")
+            return
+        }
         db.execSQL("DROP TABLE IF EXISTS $TABLE_ROAD_SEGMENTS")
         db.execSQL("DROP TABLE IF EXISTS $TABLE_ROUTE_MANEUVERS")
         db.execSQL("DROP TABLE IF EXISTS $TABLE_ROUTE_POINTS")

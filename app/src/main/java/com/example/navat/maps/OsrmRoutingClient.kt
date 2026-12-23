@@ -18,7 +18,8 @@ data class OsrmRouteResult(
     val distanceMeters: Double,
     val durationSeconds: Double,
     val polyline: List<GeoPoint>,
-    val maneuvers: List<OsrmManeuver>
+    val maneuvers: List<OsrmManeuver>,
+    val alternativePolylines: List<List<GeoPoint>> = emptyList()
 )
 
 /**
@@ -36,7 +37,7 @@ object OsrmRoutingClient {
         destination.requireValid("destination")
         return String.format(
             Locale.US,
-            "%s/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson&steps=true",
+            "%s/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson&steps=true&alternatives=true",
             BASE_URL,
             origin.lng,
             origin.lat,
@@ -91,14 +92,16 @@ object OsrmRoutingClient {
         val route = routes.getJSONObject(0)
         val totalDistance = route.optDouble("distance", 0.0)
         val totalDuration = route.optDouble("duration", 0.0)
+        val polyline = parseRouteGeometry(route)
 
-        val coordinates = route.getJSONObject("geometry").getJSONArray("coordinates")
-        val polyline = ArrayList<GeoPoint>(coordinates.length())
-        for (i in 0 until coordinates.length()) {
-            val coord = coordinates.getJSONArray(i)
-            val lng = coord.getDouble(0)
-            val lat = coord.getDouble(1)
-            polyline += GeoPoint(lat = lat, lng = lng)
+        val alternativePolylines = mutableListOf<List<GeoPoint>>()
+        val maxAltRoutes = minOf(routes.length(), 3)
+        for (idx in 1 until maxAltRoutes) {
+            val altRoute = routes.optJSONObject(idx) ?: continue
+            val altPoly = parseRouteGeometry(altRoute)
+            if (altPoly.size >= 2) {
+                alternativePolylines += altPoly
+            }
         }
 
         val maneuvers = mutableListOf<OsrmManeuver>()
@@ -127,8 +130,22 @@ object OsrmRoutingClient {
             distanceMeters = totalDistance,
             durationSeconds = totalDuration,
             polyline = polyline,
-            maneuvers = maneuvers
+            maneuvers = maneuvers,
+            alternativePolylines = alternativePolylines
         )
+    }
+
+    private fun parseRouteGeometry(route: JSONObject): List<GeoPoint> {
+        val geometry = route.optJSONObject("geometry") ?: return emptyList()
+        val coordinates = geometry.optJSONArray("coordinates") ?: return emptyList()
+        val polyline = ArrayList<GeoPoint>(coordinates.length())
+        for (i in 0 until coordinates.length()) {
+            val coord = coordinates.getJSONArray(i)
+            val lng = coord.getDouble(0)
+            val lat = coord.getDouble(1)
+            polyline += GeoPoint(lat = lat, lng = lng)
+        }
+        return polyline
     }
 
     fun mapOsrmManeuver(type: String, modifier: String): TurnArrowType {

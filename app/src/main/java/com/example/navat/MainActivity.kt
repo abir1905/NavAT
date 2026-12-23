@@ -5,16 +5,23 @@ import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
+import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
-import android.view.Choreographer
+import android.util.Log
+import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -30,6 +37,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.NestedScrollView
@@ -42,19 +50,19 @@ import com.example.navat.data.TripLeg
 import com.example.navat.maps.GeoPoint
 import com.example.navat.maps.GoogleMapsLinkExtractor
 import com.example.navat.maps.OsmPlaceSearchClient
+import com.example.navat.maps.OverpassRoadClient
 import com.example.navat.maps.PlaceSearchResult
 import com.example.navat.maps.ResolvedDestination
-import com.example.navat.navigation.BtLinkStatus
-import com.example.navat.navigation.CallAlertState
+import android.widget.ScrollView
+import com.example.navat.navigation.HudDisplayConfig
 import com.example.navat.navigation.HudRepository
-import com.example.navat.navigation.HudTransportMode
+import com.example.navat.navigation.HybridHudPhase
+import com.example.navat.navigation.StaticRouteOverviewProjector
+import com.example.navat.navigation.toOsmSegments
 import com.example.navat.service.NavigationForegroundService
-import com.example.navat.streaming.Esp32BluetoothTransmitter
-import com.example.navat.streaming.Esp32UdpTransmitter
-import com.example.navat.streaming.UdpLinkStatus
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import com.example.navat.streaming.Esp32HybridTransmitter
+import com.example.navat.streaming.ScannedWifi
+import com.example.navat.streaming.WifiScanResult
 import com.google.android.gms.common.api.ResolvableApiException
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationServices
@@ -62,15 +70,21 @@ import com.google.android.gms.location.LocationSettingsRequest
 import com.google.android.gms.location.Priority
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
-import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.card.MaterialCardView
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.slider.Slider
+import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
+import android.widget.ArrayAdapter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -79,76 +93,67 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_HOME_LAT = "home_lat"
         private const val KEY_HOME_LNG = "home_lng"
         private const val KEY_BATTERY_OPT_PROMPTED = "battery_opt_prompted"
-        private const val FAKE_ROUTE_UDP_PERIOD_MS = 20L // 50 Hz desk test stream
-        private const val UDP_METRICS_REFRESH_MS = 500L
+        private const val KEY_DISPLAY_EXPANDED = "display_customization_expanded"
     }
-
-    private lateinit var btnViewSimulatedScreen: MaterialButton
-    private lateinit var tvCyanThicknessValue: TextView
-    private lateinit var tvMapZoomValue: TextView
-    private lateinit var tvSpecsSummary: TextView
-    private lateinit var btnPlayPauseRoute: MaterialButton
-    private lateinit var btnCycleTurn: MaterialButton
-    private lateinit var btnTestCallAlert: MaterialButton
-    private lateinit var sliderCyanThickness: Slider
-    private lateinit var sliderMapZoom: Slider
 
     private lateinit var etOsmSearch: TextInputEditText
     private lateinit var btnOsmSearch: MaterialButton
     private lateinit var progressOsmSearch: LinearProgressIndicator
     private lateinit var osmSearchResultsContainer: LinearLayout
 
-    private lateinit var etHomeCoords: TextInputEditText
     private lateinit var etMapsLink: TextInputEditText
+    private lateinit var etHomeCoords: TextInputEditText
     private lateinit var btnUseGpsHome: MaterialButton
     private lateinit var btnDownloadTrip: MaterialButton
-    private lateinit var btnPreviewSavedOutbound: MaterialButton
-    private lateinit var btnPreviewSavedReturn: MaterialButton
-    private lateinit var btnToggleLiveNav: MaterialButton
     private lateinit var progressTripDownload: LinearProgressIndicator
     private lateinit var tvTripStatus: TextView
 
-    private lateinit var toggleTransportMode: MaterialButtonToggleGroup
-    private lateinit var layoutBtTransportControls: View
-    private lateinit var layoutWifiTransportControls: View
-    private lateinit var tvSelectedBtDevice: TextView
-    private lateinit var btnPickBtDevice: MaterialButton
-    private lateinit var btnReconnectBt: MaterialButton
-    private lateinit var tvEsp32ConnectionState: TextView
-    private lateinit var tvEsp32Metrics: TextView
-    private lateinit var etEsp32Ip: TextInputEditText
-    private lateinit var etEsp32Port: TextInputEditText
-    private lateinit var btnApplyEsp32: MaterialButton
-    private lateinit var switchAllowAnyWifi: MaterialSwitch
+    private lateinit var btnPreviewJourney: MaterialButton
+    private lateinit var btnToggleLiveNav: MaterialButton
+    private lateinit var btnViewSimulatedScreen: MaterialButton
+
+    private lateinit var layoutDisplayCustomizationHeader: View
+    private lateinit var layoutDisplayCustomizationContent: View
+    private lateinit var tvDisplayCustomizationSummary: TextView
+    private lateinit var tvDisplayCustomizationToggle: TextView
+    private lateinit var tvMapZoomValue: TextView
+    private lateinit var tvRouteWidthValue: TextView
+    private lateinit var tvArrowSizeValue: TextView
+    private lateinit var sliderMapZoom: Slider
+    private lateinit var sliderRouteWidth: Slider
+    private lateinit var sliderArrowSize: Slider
+    private lateinit var layoutRouteColorChips: LinearLayout
+
+    private lateinit var cardBtStatusPill: MaterialCardView
+    private lateinit var tvBtStatusPill: TextView
 
     private lateinit var tripRepository: OfflineTripRepository
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val searchExecutor = Executors.newSingleThreadExecutor()
-    private val fakeUdpExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
-    private var fakeUdpFuture: ScheduledFuture<*>? = null
-
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val simulator = FakeRouteSimulator()
-    private val turnOrder = TurnArrowType.entries
-    private var turnCycleIndex = 1 // Start at LEFT to match initial preview
 
-    private var isRoutePlaying = false
-    private var lastFrameNanos = 0L
     private var isDownloading = false
     private var suppressSearchTextWatcher = false
+    private var suppressDisplaySliderCallbacks = false
+    private var isDisplayCardExpanded = true
     private var latestSearchSeq = 0
     private var pendingSearchRunnable: Runnable? = null
     private var activeTripSummary: SavedTripSummary? = null
-    private var selectedLiveLeg: TripLeg = TripLeg.OUTBOUND
 
     private var currentScaleMode: PreviewScaleMode = PreviewScaleMode.REAL_SIZE_1X
-    private var currentCyanThicknessPx: Float = HardwareDisplayPreviewView.DEFAULT_CYAN_LINE_PX
-    private var currentMapZoom: Float = HardwareDisplayPreviewView.DEFAULT_MAP_ZOOM
     private var currentPreviewPacket: MapPacket = MapPacket()
 
     private var simulatedScreenDialog: Dialog? = null
     private var dialogPreviewView: HardwareDisplayPreviewView? = null
     private var dialogDimensionsView: TextView? = null
+    private var dialogStatusView: TextView? = null
+    private var dialogCloseButton: MaterialButton? = null
+
+    private var isStaticOverviewOpen = false
+    private var staticOverviewTripId: Long = -1L
+    private var staticOverviewPacket: MapPacket? = null
+    private var staticOverviewStatusText: String? = null
+    private var previewRoadsJob: Job? = null
 
     private data class SelectedDestination(
         val lat: Double,
@@ -162,31 +167,26 @@ class MainActivity : AppCompatActivity() {
     private var pendingAutoResumeAfterSettings = false
     private var pendingStartLiveNavAfterPermission = false
     private var hasPromptedBatteryOptimization = false
+    private var hasPromptedBackgroundLocationThisSession = false
+    private var bgPermissionLaunchElapsedMs = 0L
     private var pendingHomeRequestId: Long = 0L
     private var passiveHomeFixMode = false
-    private var testCallAlertJob: Job? = null
     private var pendingBtPermissionAction: (() -> Unit)? = null
 
-    private val udpMetricsDecayTicker = object : Runnable {
-        override fun run() {
-            renderActiveTransportUi()
-            mainHandler.postDelayed(this, UDP_METRICS_REFRESH_MS)
-        }
-    }
+    private val colorChipViews = mutableListOf<Pair<String, View>>()
 
     private val btPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        val granted = Esp32BluetoothTransmitter.hasBluetoothConnectPermission(this)
+        val granted = Esp32HybridTransmitter.hasBluetoothConnectPermission(this)
         val action = pendingBtPermissionAction
         pendingBtPermissionAction = null
         if (granted) {
-            Esp32BluetoothTransmitter.reconnectNow(this)
             action?.invoke()
         } else {
-            tvTripStatus.text = "Bluetooth permission needed to connect to DisplayESP."
-            renderActiveTransportUi()
+            tvTripStatus.setText(R.string.bt_permission_needed)
         }
+        renderHybridStatusPill()
     }
 
     private val locationSettingsLauncher = registerForActivityResult(
@@ -198,7 +198,31 @@ class MainActivity : AppCompatActivity() {
             pendingAutoResumeAfterSettings = false
             pendingDownloadAfterGps = null
             pendingDestinationAfterGps = null
-            tvTripStatus.text = "Device location remained off. Tap Use GPS or enter Home Lat, Lng manually."
+            tvTripStatus.text = getString(R.string.status_missing_home)
+        }
+    }
+
+    private val appSettingsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (hasLocationPermission()) {
+            startLiveForegroundNavigation()
+        }
+    }
+
+    private val backgroundLocationLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startLiveForegroundNavigation()
+            return@registerForActivityResult
+        }
+        val elapsedSinceLaunch = SystemClock.elapsedRealtime() - bgPermissionLaunchElapsedMs
+        if (elapsedSinceLaunch < 350L) {
+            // System immediately ignored/rejected inline background request -> guide to App Settings.
+            openAppPermissionSettings()
+        } else if (hasLocationPermission()) {
+            startLiveForegroundNavigation()
         }
     }
 
@@ -210,12 +234,7 @@ class MainActivity : AppCompatActivity() {
         if (pendingStartLiveNavAfterPermission) {
             pendingStartLiveNavAfterPermission = false
             if (locationGranted) {
-                if (Esp32BluetoothTransmitter.hasBluetoothConnectPermission(this) &&
-                    HudRepository.transportMode.value == HudTransportMode.BLUETOOTH_SPP
-                ) {
-                    Esp32BluetoothTransmitter.reconnectNow(this)
-                }
-                startLiveForegroundNavigation()
+                ensureBackgroundLocationThenStartNav()
             } else {
                 tvTripStatus.setText(R.string.status_location_denied)
             }
@@ -230,19 +249,6 @@ class MainActivity : AppCompatActivity() {
             pendingDestinationAfterGps = null
             pendingAutoResumeAfterSettings = false
             tvTripStatus.setText(R.string.status_location_denied)
-        }
-    }
-
-    private val frameCallback = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            if (!isRoutePlaying) return
-            if (lastFrameNanos != 0L) {
-                val deltaSeconds = (frameTimeNanos - lastFrameNanos) / 1_000_000_000f
-                val packet = simulator.step(deltaSeconds)
-                applyPreviewPacket(packet)
-            }
-            lastFrameNanos = frameTimeNanos
-            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
@@ -276,9 +282,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         tripRepository = OfflineTripRepository(this)
-        Esp32UdpTransmitter.initConfig(this)
-        Esp32BluetoothTransmitter.initConfig(this)
+        HudRepository.loadDisplayConfig(this)
+        Esp32HybridTransmitter.initConfig(this)
+        Esp32HybridTransmitter.onUiSessionCreated(this)
+
         bindViews()
+        setupRouteColorChips()
         setupInitialState()
         setupListeners()
         setupInputFocusScrolling(scrollView)
@@ -294,16 +303,22 @@ class MainActivity : AppCompatActivity() {
                     HudRepository.isNavigating.collect { navigating ->
                         updateLiveNavButtonState(navigating)
                         btnToggleLiveNav.isEnabled = navigating || activeTripSummary != null
-                        if (navigating) {
-                            stopRouteAnimation()
+                        if (navigating && isStaticOverviewOpen) {
+                            stopStaticOverviewPreview()
                         }
                     }
                 }
                 launch {
                     HudRepository.latestPacket.collect { packet ->
-                        if (packet != null && (HudRepository.isNavigating.value || !isRoutePlaying)) {
+                        if (packet != null && !isStaticOverviewOpen) {
                             applyPreviewPacket(packet)
                         }
+                    }
+                }
+                launch {
+                    HudRepository.displayConfig.collect { config ->
+                        dialogPreviewView?.applyDisplayConfig(config)
+                        renderDisplayCustomizationReadouts(config)
                     }
                 }
                 launch {
@@ -314,23 +329,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
-                    HudRepository.udpStats.collect {
-                        renderActiveTransportUi()
-                    }
-                }
-                launch {
-                    HudRepository.transportMode.collect {
-                        renderActiveTransportUi()
-                    }
-                }
-                launch {
-                    HudRepository.btConnectionState.collect {
-                        renderActiveTransportUi()
-                    }
-                }
-                launch {
-                    HudRepository.btStats.collect {
-                        renderActiveTransportUi()
+                    HudRepository.hybridStatus.collect {
+                        renderHybridStatusPill()
                     }
                 }
                 launch {
@@ -372,7 +372,7 @@ class MainActivity : AppCompatActivity() {
         val scheduleScroll = { target: View ->
             scrollView.postDelayed({ scrollInputAboveKeyboard(scrollView, target) }, 180L)
         }
-        val inputs = listOf(etOsmSearch, etHomeCoords, etMapsLink, etEsp32Ip, etEsp32Port)
+        val inputs = listOf(etOsmSearch, etMapsLink, etHomeCoords)
         for (editText in inputs) {
             editText.setOnFocusChangeListener { view, hasFocus ->
                 if (hasFocus) scheduleScroll(view)
@@ -384,7 +384,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun scrollInputAboveKeyboard(scrollView: NestedScrollView, target: View) {
-        val rect = android.graphics.Rect()
+        val rect = Rect()
         target.getDrawingRect(rect)
         scrollView.offsetDescendantRectToMyCoords(target, rect)
         val extraMargin = (20 * resources.displayMetrics.density).toInt()
@@ -403,13 +403,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        Esp32BluetoothTransmitter.setUiActive(this, true)
-        mainHandler.post(udpMetricsDecayTicker)
+        Esp32HybridTransmitter.setUiActive(this, true)
+        if (isStaticOverviewOpen && simulatedScreenDialog?.isShowing == true) {
+            Esp32HybridTransmitter.setStaticPreviewPacket(staticOverviewPacket)
+        }
     }
 
     override fun onStop() {
-        mainHandler.removeCallbacks(udpMetricsDecayTicker)
-        Esp32BluetoothTransmitter.setUiActive(this, false)
+        Esp32HybridTransmitter.setUiActive(this, false)
         super.onStop()
     }
 
@@ -420,113 +421,115 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
-        btnViewSimulatedScreen = findViewById(R.id.btnViewSimulatedScreen)
-        tvCyanThicknessValue = findViewById(R.id.tvCyanThicknessValue)
-        tvMapZoomValue = findViewById(R.id.tvMapZoomValue)
-        tvSpecsSummary = findViewById(R.id.tvSpecsSummary)
-        btnPlayPauseRoute = findViewById(R.id.btnPlayPauseRoute)
-        btnCycleTurn = findViewById(R.id.btnCycleTurn)
-        btnTestCallAlert = findViewById(R.id.btnTestCallAlert)
-        sliderCyanThickness = findViewById(R.id.sliderCyanThickness)
-        sliderMapZoom = findViewById(R.id.sliderMapZoom)
-
         etOsmSearch = findViewById(R.id.etOsmSearch)
         btnOsmSearch = findViewById(R.id.btnOsmSearch)
         progressOsmSearch = findViewById(R.id.progressOsmSearch)
         osmSearchResultsContainer = findViewById(R.id.osmSearchResultsContainer)
 
-        etHomeCoords = findViewById(R.id.etHomeCoords)
         etMapsLink = findViewById(R.id.etMapsLink)
+        etHomeCoords = findViewById(R.id.etHomeCoords)
         btnUseGpsHome = findViewById(R.id.btnUseGpsHome)
         btnDownloadTrip = findViewById(R.id.btnDownloadTrip)
-        btnPreviewSavedOutbound = findViewById(R.id.btnPreviewSavedOutbound)
-        btnPreviewSavedReturn = findViewById(R.id.btnPreviewSavedReturn)
-        btnToggleLiveNav = findViewById(R.id.btnToggleLiveNav)
         progressTripDownload = findViewById(R.id.progressTripDownload)
         tvTripStatus = findViewById(R.id.tvTripStatus)
 
-        toggleTransportMode = findViewById(R.id.toggleTransportMode)
-        layoutBtTransportControls = findViewById(R.id.layoutBtTransportControls)
-        layoutWifiTransportControls = findViewById(R.id.layoutWifiTransportControls)
-        tvSelectedBtDevice = findViewById(R.id.tvSelectedBtDevice)
-        btnPickBtDevice = findViewById(R.id.btnPickBtDevice)
-        btnReconnectBt = findViewById(R.id.btnReconnectBt)
-        tvEsp32ConnectionState = findViewById(R.id.tvEsp32ConnectionState)
-        tvEsp32Metrics = findViewById(R.id.tvEsp32Metrics)
-        etEsp32Ip = findViewById(R.id.etEsp32Ip)
-        etEsp32Port = findViewById(R.id.etEsp32Port)
-        btnApplyEsp32 = findViewById(R.id.btnApplyEsp32)
-        switchAllowAnyWifi = findViewById(R.id.switchAllowAnyWifi)
+        btnPreviewJourney = findViewById(R.id.btnPreviewJourney)
+        btnToggleLiveNav = findViewById(R.id.btnToggleLiveNav)
+        btnViewSimulatedScreen = findViewById(R.id.btnViewSimulatedScreen)
+
+        layoutDisplayCustomizationHeader = findViewById(R.id.layoutDisplayCustomizationHeader)
+        layoutDisplayCustomizationContent = findViewById(R.id.layoutDisplayCustomizationContent)
+        tvDisplayCustomizationSummary = findViewById(R.id.tvDisplayCustomizationSummary)
+        tvDisplayCustomizationToggle = findViewById(R.id.tvDisplayCustomizationToggle)
+        tvMapZoomValue = findViewById(R.id.tvMapZoomValue)
+        tvRouteWidthValue = findViewById(R.id.tvRouteWidthValue)
+        tvArrowSizeValue = findViewById(R.id.tvArrowSizeValue)
+        sliderMapZoom = findViewById(R.id.sliderMapZoom)
+        sliderRouteWidth = findViewById(R.id.sliderRouteWidth)
+        sliderArrowSize = findViewById(R.id.sliderArrowSize)
+        layoutRouteColorChips = findViewById(R.id.layoutRouteColorChips)
+
+        cardBtStatusPill = findViewById(R.id.cardBtStatusPill)
+        tvBtStatusPill = findViewById(R.id.tvBtStatusPill)
+    }
+
+    private fun setupRouteColorChips() {
+        layoutRouteColorChips.removeAllViews()
+        colorChipViews.clear()
+
+        val density = resources.displayMetrics.density
+        val sizePx = (36f * density).toInt()
+        val marginEndPx = (12f * density).toInt()
+
+        for (preset in HudRepository.ROUTE_COLOR_PRESETS) {
+            val chip = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
+                    marginEnd = marginEndPx
+                }
+                contentDescription = preset.name
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    val updated = HudRepository.displayConfig.value.copy(routeColorHex = preset.hex)
+                    onDisplayCustomizationChanged(updated, reprojectPreview = false)
+                }
+            }
+            layoutRouteColorChips.addView(chip)
+            colorChipViews += preset.hex to chip
+        }
+    }
+
+    private fun updateColorChipDrawables(selectedHex: String) {
+        val density = resources.displayMetrics.density
+        val selectedStrokePx = (3f * density).toInt().coerceAtLeast(3)
+        val idleStrokePx = (1.5f * density).toInt().coerceAtLeast(1)
+
+        for ((hex, chip) in colorChipViews) {
+            val isSelected = hex.equals(selectedHex, ignoreCase = true)
+            val fillColor = HudRepository.ROUTE_COLOR_PRESETS
+                .firstOrNull { it.hex == hex }
+                ?.colorInt()
+                ?: Color.CYAN
+            val drawable = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(fillColor)
+                setStroke(
+                    if (isSelected) selectedStrokePx else idleStrokePx,
+                    if (isSelected) Color.WHITE else Color.DKGRAY
+                )
+            }
+            chip.background = drawable
+            chip.scaleX = if (isSelected) 1.15f else 1.0f
+            chip.scaleY = if (isSelected) 1.15f else 1.0f
+        }
     }
 
     private fun setupInitialState() {
         currentScaleMode = PreviewScaleMode.REAL_SIZE_1X
-        currentCyanThicknessPx = HardwareDisplayPreviewView.DEFAULT_CYAN_LINE_PX
-        currentMapZoom = HardwareDisplayPreviewView.DEFAULT_MAP_ZOOM
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        isDisplayCardExpanded = prefs.getBoolean(KEY_DISPLAY_EXPANDED, true)
+        applyDisplayExpansionUi()
+
+        val savedConfig = HudRepository.loadDisplayConfig(this)
+        suppressDisplaySliderCallbacks = true
+        sliderMapZoom.value = savedConfig.mapZoom.coerceIn(0.5f, 2.5f)
+        sliderRouteWidth.value = savedConfig.routeLineWidthPx.coerceIn(2f, 20f)
+        sliderArrowSize.value = savedConfig.arrowScale.coerceIn(0.6f, 2.0f)
+        suppressDisplaySliderCallbacks = false
+        renderDisplayCustomizationReadouts(savedConfig)
 
         val activePacket = if (HudRepository.isNavigating.value) {
             HudRepository.latestPacket.value
         } else {
             null
         }
-        applyPreviewPacket(activePacket ?: simulator.resetToInitialPreview())
-
-        sliderCyanThickness.value = HardwareDisplayPreviewView.DEFAULT_CYAN_LINE_PX
-        sliderMapZoom.value = HardwareDisplayPreviewView.DEFAULT_MAP_ZOOM
-
-        val udpStatus = Esp32UdpTransmitter.getStatus()
-        etEsp32Ip.setText(udpStatus.targetIp)
-        etEsp32Port.setText(udpStatus.targetPort.toString())
-        switchAllowAnyWifi.isChecked = udpStatus.allowAnyWifi
-
-        val modeButtonId = if (HudRepository.transportMode.value == HudTransportMode.WIFI_UDP) {
-            R.id.btnTransportWifiUdp
-        } else {
-            R.id.btnTransportBluetooth
-        }
-        toggleTransportMode.check(modeButtonId)
-        renderActiveTransportUi()
-
-        updateControlReadouts()
+        applyPreviewPacket(activePacket ?: MapPacket())
+        renderHybridStatusPill()
         updateLiveNavButtonState(HudRepository.isNavigating.value)
     }
 
     private fun setupListeners() {
-        btnViewSimulatedScreen.setOnClickListener {
-            showSimulatedScreenDialog()
-        }
-
-        btnPlayPauseRoute.setOnClickListener {
-            if (isRoutePlaying) {
-                stopRouteAnimation()
-            } else {
-                startRouteAnimation()
-            }
-        }
-
-        btnCycleTurn.setOnClickListener {
-            turnCycleIndex = (turnCycleIndex + 1) % turnOrder.size
-            val packet = simulator.jumpBeforeTurn(turnOrder[turnCycleIndex])
-            applyPreviewPacket(packet)
-            Esp32BluetoothTransmitter.sendHudFrame(packet)
-        }
-
-        btnTestCallAlert.setOnClickListener {
-            triggerTestCallAlert5s()
-        }
-
-        sliderCyanThickness.addOnChangeListener { _, value, _ ->
-            currentCyanThicknessPx = value
-            dialogPreviewView?.cyanLineThicknessPx = value
-            updateControlReadouts()
-        }
-
-        sliderMapZoom.addOnChangeListener { _, value, _ ->
-            currentMapZoom = value
-            dialogPreviewView?.mapZoom = value
-            updateControlReadouts()
-        }
-
         btnUseGpsHome.setOnClickListener {
             pendingDownloadAfterGps = null
             pendingDestinationAfterGps = null
@@ -534,18 +537,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnDownloadTrip.setOnClickListener {
-            val sharedText = etMapsLink.text?.toString().orEmpty()
-            startOfflineRoundTripDownload(sharedText, subject = null)
+            val sharedText = etMapsLink.text?.toString().orEmpty().trim()
+            if (sharedText.isNotEmpty()) {
+                startOneWayRouteDownload(sharedText, subject = null)
+            } else {
+                val searchQuery = etOsmSearch.text?.toString().orEmpty().trim()
+                if (searchQuery.length >= 2) {
+                    triggerOsmSearch(searchQuery)
+                } else {
+                    tvTripStatus.text = getString(R.string.status_no_trip_saved)
+                }
+            }
         }
 
-        btnPreviewSavedOutbound.setOnClickListener {
-            selectedLiveLeg = TripLeg.OUTBOUND
-            previewSavedLeg(TripLeg.OUTBOUND)
-        }
-
-        btnPreviewSavedReturn.setOnClickListener {
-            selectedLiveLeg = TripLeg.RETURN
-            previewSavedLeg(TripLeg.RETURN)
+        btnPreviewJourney.setOnClickListener {
+            openStaticRouteOverview()
         }
 
         btnToggleLiveNav.setOnClickListener {
@@ -553,47 +559,292 @@ class MainActivity : AppCompatActivity() {
                 startService(NavigationForegroundService.stopIntent(this))
                 updateLiveNavButtonState(isRunning = false)
             } else {
+                stopStaticOverviewPreview()
                 requestPermissionsAndStartLiveNav()
             }
         }
 
-        toggleTransportMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            val chosenMode = if (checkedId == R.id.btnTransportWifiUdp) {
-                HudTransportMode.WIFI_UDP
-            } else {
-                HudTransportMode.BLUETOOTH_SPP
-            }
-            if (HudRepository.transportMode.value != chosenMode) {
-                Esp32BluetoothTransmitter.setTransportMode(this, chosenMode)
-                if (chosenMode == HudTransportMode.BLUETOOTH_SPP) {
-                    ensureBtPermissionsThen(onReady = {})
-                }
-            }
-            renderActiveTransportUi()
+        btnViewSimulatedScreen.setOnClickListener {
+            showSimulatedScreenDialog(isStaticOverviewPreview = false)
         }
 
-        btnPickBtDevice.setOnClickListener {
+        layoutDisplayCustomizationHeader.setOnClickListener {
+            isDisplayCardExpanded = !isDisplayCardExpanded
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit {
+                putBoolean(KEY_DISPLAY_EXPANDED, isDisplayCardExpanded)
+            }
+            applyDisplayExpansionUi()
+        }
+
+        sliderMapZoom.addOnChangeListener { _, value, _ ->
+            if (suppressDisplaySliderCallbacks) return@addOnChangeListener
+            val updated = HudRepository.displayConfig.value.copy(mapZoom = value)
+            onDisplayCustomizationChanged(updated, reprojectPreview = true)
+        }
+
+        sliderRouteWidth.addOnChangeListener { _, value, _ ->
+            if (suppressDisplaySliderCallbacks) return@addOnChangeListener
+            val updated = HudRepository.displayConfig.value.copy(routeLineWidthPx = value)
+            onDisplayCustomizationChanged(updated, reprojectPreview = false)
+        }
+
+        sliderArrowSize.addOnChangeListener { _, value, _ ->
+            if (suppressDisplaySliderCallbacks) return@addOnChangeListener
+            val updated = HudRepository.displayConfig.value.copy(arrowScale = value)
+            onDisplayCustomizationChanged(updated, reprojectPreview = false)
+        }
+
+        cardBtStatusPill.setOnClickListener {
             ensureBtPermissionsThen {
-                showPairedBluetoothDevicePicker()
+                showHudSetupDialog()
             }
-        }
-
-        btnReconnectBt.setOnClickListener {
-            ensureBtPermissionsThen {
-                Esp32BluetoothTransmitter.reconnectNow(this)
-            }
-        }
-
-        btnApplyEsp32.setOnClickListener {
-            applyEsp32SettingsFromUi()
-        }
-
-        switchAllowAnyWifi.setOnCheckedChangeListener { _, _ ->
-            applyEsp32SettingsFromUi()
         }
 
         setupOsmSearchBar()
+    }
+
+    private fun applyDisplayExpansionUi() {
+        layoutDisplayCustomizationContent.visibility =
+            if (isDisplayCardExpanded) View.VISIBLE else View.GONE
+        tvDisplayCustomizationToggle.text = if (isDisplayCardExpanded) "Hide" else "Edit"
+    }
+
+    private fun onDisplayCustomizationChanged(
+        newConfig: HudDisplayConfig,
+        reprojectPreview: Boolean
+    ) {
+        val saved = HudRepository.saveDisplayConfig(this, newConfig)
+        dialogPreviewView?.applyDisplayConfig(saved)
+        renderDisplayCustomizationReadouts(saved)
+
+        if (!reprojectPreview || HudRepository.isNavigating.value || isStaticOverviewOpen) return
+
+        val summary = activeTripSummary
+        if (summary != null) {
+            val tripId = summary.tripId
+            val targetZoom = saved.mapZoom
+            ioExecutor.execute {
+                val packet = tripRepository.buildOfflinePreviewPacket(
+                    tripId = tripId,
+                    mapZoom = targetZoom
+                )
+                if (packet != null) {
+                    runOnUiThread {
+                        if (!HudRepository.isNavigating.value && !isStaticOverviewOpen) {
+                            applyPreviewPacket(packet)
+                            Esp32HybridTransmitter.sendHudFrame(packet)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun renderDisplayCustomizationReadouts(config: HudDisplayConfig) {
+        tvMapZoomValue.text = String.format(Locale.US, "%.2f×", config.mapZoom)
+        tvRouteWidthValue.text = String.format(Locale.US, "%d px", config.routeLineWidthPx.toInt())
+        tvArrowSizeValue.text = String.format(Locale.US, "%.1f×", config.arrowScale)
+
+        val colorName = HudRepository.ROUTE_COLOR_PRESETS
+            .firstOrNull { it.hex.equals(config.routeColorHex, ignoreCase = true) }
+            ?.name ?: "Cyan"
+
+        tvDisplayCustomizationSummary.text = String.format(
+            Locale.US,
+            "Zoom %.2f× • Line %d px • Arrow %.1f× • %s",
+            config.mapZoom,
+            config.routeLineWidthPx.toInt(),
+            config.arrowScale,
+            colorName
+        )
+        updateColorChipDrawables(config.routeColorHex)
+    }
+
+    private fun openStaticRouteOverview() {
+        val summary = activeTripSummary ?: return
+        stopStaticOverviewPreview()
+
+        ensureBtPermissionsThen {
+            Esp32HybridTransmitter.ensureConnectedIfConfigured(this)
+        }
+
+        previewRoadsJob = lifecycleScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                tripRepository.loadTripLegForNavigation(summary.tripId, TripLeg.OUTBOUND)
+            } ?: return@launch
+
+            val totalDistanceM = loaded.distanceMeters.takeIf { it > 0.0 } ?: summary.distanceMeters
+            val totalDurationS = loaded.durationSeconds.takeIf { it > 0.0 } ?: summary.durationSeconds
+            val bbox = StaticRouteOverviewProjector.computePaddedBoundingBox(
+                primaryPolyline = loaded.polyline,
+                alternativePolylines = loaded.alternativePolylines
+            )
+            val bboxLabel = bbox?.let {
+                OverpassRoadClient.formatBboxCoordinatesOrEmpty(it.minLat, it.minLng, it.maxLat, it.maxLng)
+            }.orEmpty().ifBlank { "none" }
+            val cachedPolylines = withContext(Dispatchers.IO) {
+                tripRepository.loadCachedSurroundingPolylines(summary.tripId, bbox)
+            }
+
+            if (cachedPolylines.isNotEmpty()) {
+                val cachedSegs = cachedPolylines.toOsmSegments()
+                val cachedPacket = StaticRouteOverviewProjector.project(
+                    primaryPolyline = loaded.polyline,
+                    alternativePolylines = loaded.alternativePolylines,
+                    surroundingRoads = cachedSegs,
+                    destinationName = loaded.destinationName,
+                    totalDistanceMeters = totalDistanceM,
+                    totalDurationSeconds = totalDurationS
+                ) ?: return@launch
+
+                if (isFinishing || isDestroyed) return@launch
+
+                val loadedSegs = cachedPacket.backgroundStreetLines.size
+                Log.i(
+                    OverpassRoadClient.LOG_TAG,
+                    "bbox=$bboxLabel fromCache=true httpCode=0 rawElements=${cachedSegs.size} parsedWays=${cachedPolylines.size} finalSegments=$loadedSegs remark=none"
+                )
+
+                isStaticOverviewOpen = true
+                staticOverviewTripId = summary.tripId
+                staticOverviewPacket = cachedPacket
+                staticOverviewStatusText = if (loadedSegs > 0) {
+                    "Surrounding roads cached ($loadedSegs segs)"
+                } else {
+                    "Route preview ready (cached)"
+                }
+
+                applyPreviewPacket(cachedPacket)
+                Esp32HybridTransmitter.setStaticPreviewPacket(cachedPacket)
+                showSimulatedScreenDialog(isStaticOverviewPreview = true)
+                return@launch
+            }
+
+            val initialPacket = StaticRouteOverviewProjector.project(
+                primaryPolyline = loaded.polyline,
+                alternativePolylines = loaded.alternativePolylines,
+                surroundingRoads = emptyList(),
+                destinationName = loaded.destinationName,
+                totalDistanceMeters = totalDistanceM,
+                totalDurationSeconds = totalDurationS
+            ) ?: return@launch
+
+            if (isFinishing || isDestroyed) return@launch
+
+            isStaticOverviewOpen = true
+            staticOverviewTripId = summary.tripId
+            staticOverviewPacket = initialPacket
+
+            val online = isNetworkOnline()
+            staticOverviewStatusText = if (online) {
+                "Fetching surrounding roads..."
+            } else {
+                "Offline — showing route only"
+            }
+
+            applyPreviewPacket(initialPacket)
+            Esp32HybridTransmitter.setStaticPreviewPacket(initialPacket)
+            showSimulatedScreenDialog(isStaticOverviewPreview = true)
+
+            if (!online || bbox == null) {
+                if (bbox == null) {
+                    Log.w(
+                        OverpassRoadClient.LOG_TAG,
+                        "bbox=$bboxLabel fromCache=false httpCode=0 rawElements=0 parsedWays=0 finalSegments=0 remark=\"invalid_route_bounds\""
+                    )
+                    staticOverviewStatusText = "Invalid route bounds — showing route only"
+                    updateDialogStatusText()
+                }
+                return@launch
+            }
+
+            var fetchErrorSummary: String? = null
+            val majorPolylines = try {
+                OverpassRoadClient.fetchMajorRoadPolylinesInBoundingBoxSuspend(
+                    minLat = bbox.minLat,
+                    minLng = bbox.minLng,
+                    maxLat = bbox.maxLat,
+                    maxLng = bbox.maxLng
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                fetchErrorSummary = e.message?.takeIf { it.isNotBlank() }
+                    ?: e.javaClass.simpleName
+                null
+            }
+
+            if (!majorPolylines.isNullOrEmpty()) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    tripRepository.saveCachedSurroundingPolylines(summary.tripId, bbox, majorPolylines)
+                }
+            }
+
+            if (!isStaticOverviewOpen || staticOverviewTripId != summary.tripId) {
+                return@launch
+            }
+
+            if (majorPolylines == null) {
+                staticOverviewStatusText = fetchErrorSummary ?: "Overpass unavailable"
+                updateDialogStatusText()
+                return@launch
+            }
+
+            if (majorPolylines.isEmpty()) {
+                staticOverviewStatusText = "No surrounding roads in bounds — showing route only"
+                updateDialogStatusText()
+                return@launch
+            }
+
+            val fullSegs = majorPolylines.toOsmSegments()
+            val enrichedPacket = StaticRouteOverviewProjector.project(
+                primaryPolyline = loaded.polyline,
+                alternativePolylines = loaded.alternativePolylines,
+                surroundingRoads = fullSegs,
+                destinationName = loaded.destinationName,
+                totalDistanceMeters = totalDistanceM,
+                totalDurationSeconds = totalDurationS
+            ) ?: return@launch
+
+            if (!isStaticOverviewOpen || staticOverviewTripId != summary.tripId) {
+                return@launch
+            }
+
+            staticOverviewPacket = enrichedPacket
+            val loadedSegs = enrichedPacket.backgroundStreetLines.size
+            Log.i(
+                OverpassRoadClient.LOG_TAG,
+                "bbox=$bboxLabel fromCache=false storedWays=${majorPolylines.size} storedSegments=${fullSegs.size} overviewCapSegments=$loadedSegs"
+            )
+            staticOverviewStatusText = if (loadedSegs > 0) {
+                "Surrounding roads loaded ($loadedSegs segs)"
+            } else {
+                "No surrounding roads in viewport — showing route only"
+            }
+            applyPreviewPacket(enrichedPacket)
+            Esp32HybridTransmitter.setStaticPreviewPacket(enrichedPacket)
+            updateDialogStatusText()
+        }
+    }
+
+    private fun stopStaticOverviewPreview() {
+        previewRoadsJob?.cancel()
+        previewRoadsJob = null
+        isStaticOverviewOpen = false
+        staticOverviewTripId = -1L
+        staticOverviewPacket = null
+        staticOverviewStatusText = null
+        Esp32HybridTransmitter.setStaticPreviewPacket(null)
+        dialogCloseButton?.setText(R.string.btn_close_simulated_screen)
+        updateDialogStatusText()
+    }
+
+    private fun isNetworkOnline(): Boolean {
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
     private fun setupOsmSearchBar() {
@@ -681,7 +932,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(padH, padV, padH, padV)
                 isClickable = true
                 isFocusable = true
-                val typedValue = android.util.TypedValue()
+                val typedValue = TypedValue()
                 theme.resolveAttribute(android.R.attr.selectableItemBackground, typedValue, true)
                 setBackgroundResource(typedValue.resourceId)
             }
@@ -689,7 +940,7 @@ class MainActivity : AppCompatActivity() {
             val titleView = TextView(this).apply {
                 text = result.title
                 textSize = 14f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTypeface(typeface, Typeface.BOLD)
             }
             row.addView(titleView)
 
@@ -722,7 +973,7 @@ class MainActivity : AppCompatActivity() {
                         1
                     )
                     alpha = 0.15f
-                    setBackgroundColor(android.graphics.Color.GRAY)
+                    setBackgroundColor(Color.GRAY)
                 }
                 osmSearchResultsContainer.addView(divider)
             }
@@ -735,51 +986,10 @@ class MainActivity : AppCompatActivity() {
         target.clearFocus()
     }
 
-    private fun applyEsp32SettingsFromUi() {
-        val ip = etEsp32Ip.text?.toString().orEmpty().trim()
-            .ifEmpty { Esp32UdpTransmitter.DEFAULT_ESP32_IP }
-        val port = etEsp32Port.text?.toString()?.trim()?.toIntOrNull()
-            ?.coerceIn(1, 65_535)
-            ?: Esp32UdpTransmitter.DEFAULT_UDP_PORT
-        etEsp32Ip.setText(ip)
-        etEsp32Port.setText(port.toString())
-        Esp32UdpTransmitter.updateConfig(
-            context = this,
-            ip = ip,
-            port = port,
-            allowAnyWifiMode = switchAllowAnyWifi.isChecked
-        )
-    }
-
-    private fun renderActiveTransportUi() {
-        val mode = HudRepository.transportMode.value
-        if (mode == HudTransportMode.BLUETOOTH_SPP) {
-            layoutBtTransportControls.visibility = View.VISIBLE
-            layoutWifiTransportControls.visibility = View.GONE
-            val btStatus: BtLinkStatus = Esp32BluetoothTransmitter.getStatus()
-            tvEsp32ConnectionState.text = btStatus.connectionState
-            val targetLabel = if (btStatus.deviceAddress.isNotEmpty()) {
-                "${btStatus.deviceName} (${btStatus.deviceAddress})"
-            } else {
-                btStatus.deviceName
-            }
-            tvSelectedBtDevice.text = if (btStatus.detailMessage.isNotEmpty()) {
-                "Paired Target: $targetLabel • ${btStatus.detailMessage}"
-            } else {
-                "Paired Target: $targetLabel"
-            }
-            tvEsp32Metrics.text = String.format(
-                Locale.US,
-                "SPP: %s  |  Rate: %d pkt/s (20 Hz max)  |  Last: %d B",
-                btStatus.deviceName,
-                btStatus.packetsPerSec,
-                btStatus.lastPacketBytes
-            )
-        } else {
-            layoutBtTransportControls.visibility = View.GONE
-            layoutWifiTransportControls.visibility = View.VISIBLE
-            renderUdpLinkStatus(Esp32UdpTransmitter.getStatus())
-        }
+    private fun renderHybridStatusPill() {
+        val status = Esp32HybridTransmitter.getStatus()
+        val hasPerm = Esp32HybridTransmitter.hasBluetoothConnectPermission(this)
+        tvBtStatusPill.text = Esp32HybridTransmitter.buildStatusPillText(status, hasPerm)
     }
 
     private fun ensureBtPermissionsThen(onReady: () -> Unit) {
@@ -806,78 +1016,237 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showPairedBluetoothDevicePicker() {
-        val paired = Esp32BluetoothTransmitter.getPairedDevices(this)
-        if (paired.isEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle("No Paired Bluetooth Devices")
-                .setMessage(
-                    "Pair your ESP32 (\"DisplayESP\") in Android Bluetooth Settings first, then tap Reconnect."
+    private fun showHudSetupDialog() {
+        val dialogView = layoutInflater.inflate(R.layout.dialog_hud_setup, null)
+        val tvStatus = dialogView.findViewById<TextView>(R.id.tvHudDialogStatus)
+        val tilSsid = dialogView.findViewById<TextInputLayout>(R.id.tilHotspotSsid)
+        val etSsid = dialogView.findViewById<TextInputEditText>(R.id.etHotspotSsid)
+        val btnScanWifi = dialogView.findViewById<MaterialButton>(R.id.btnScanWifi)
+        val layoutScanProgress = dialogView.findViewById<View>(R.id.layoutScanProgress)
+        val tvScanEmptyHint = dialogView.findViewById<TextView>(R.id.tvScanEmptyHint)
+        val cardScannedWifiList = dialogView.findViewById<MaterialCardView>(R.id.cardScannedWifiList)
+        val svScannedWifiList = dialogView.findViewById<ScrollView>(R.id.svScannedWifiList)
+        val llScannedWifiContainer = dialogView.findViewById<LinearLayout>(R.id.llScannedWifiContainer)
+        val etPassword = dialogView.findViewById<TextInputEditText>(R.id.etHotspotPassword)
+        val actvBtDevice = dialogView.findViewById<MaterialAutoCompleteTextView>(R.id.actvBtDevice)
+
+        val status = Esp32HybridTransmitter.getStatus()
+        val hasPerm = Esp32HybridTransmitter.hasBluetoothConnectPermission(this)
+        tvStatus.text = Esp32HybridTransmitter.buildStatusPillText(status, hasPerm)
+
+        etSsid.setText(Esp32HybridTransmitter.getHotspotSsid(this))
+        etPassword.setText(Esp32HybridTransmitter.getHotspotPassword(this))
+
+        val paired = Esp32HybridTransmitter.getPairedDevices(this)
+        var pickedName = Esp32HybridTransmitter.getSelectedDeviceName(this)
+        var pickedAddress = Esp32HybridTransmitter.getSelectedDeviceAddress(this)
+
+        if (paired.isNotEmpty()) {
+            val labels = paired.map { "${it.name} (${it.address})" }
+            actvBtDevice.setAdapter(
+                ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+            )
+            var selectedIdx = paired.indexOfFirst {
+                (pickedAddress.isNotEmpty() &&
+                    it.address.equals(pickedAddress, ignoreCase = true)) ||
+                    it.name.equals(pickedName, ignoreCase = true)
+            }
+            if (selectedIdx < 0) selectedIdx = 0
+            pickedName = paired[selectedIdx].name
+            pickedAddress = paired[selectedIdx].address
+            actvBtDevice.setText(labels[selectedIdx], false)
+            actvBtDevice.setOnItemClickListener { _, _, position, _ ->
+                pickedName = paired[position].name
+                pickedAddress = paired[position].address
+            }
+        } else {
+            val fallbackLabel = "$pickedName (pair in Bluetooth Settings)"
+            actvBtDevice.setAdapter(
+                ArrayAdapter(this, android.R.layout.simple_list_item_1, listOf(fallbackLabel))
+            )
+            actvBtDevice.setText(fallbackLabel, false)
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(R.string.hud_dialog_title)
+            .setView(dialogView)
+            .setPositiveButton(R.string.btn_connect_hud, null)
+            .setNegativeButton(android.R.string.cancel, null)
+
+        val showDisconnect = status.phase == HybridHudPhase.HOTSPOT_UDP_ONLY ||
+            status.phase == HybridHudPhase.BT_HANDSHAKE ||
+            status.phase == HybridHudPhase.JOINING_HOTSPOT
+        if (showDisconnect) {
+            builder.setNeutralButton(R.string.btn_disconnect_hud) { _, _ ->
+                Esp32HybridTransmitter.disconnect()
+                renderHybridStatusPill()
+            }
+        }
+
+        val dialog = builder.create()
+        var activeScanJob: Job? = null
+        var dialogStatusJob: Job? = null
+        var didConnect = false
+
+        fun renderScannedNetworks(networks: List<ScannedWifi>) {
+            llScannedWifiContainer.removeAllViews()
+            if (networks.isEmpty()) {
+                cardScannedWifiList.visibility = View.GONE
+                tvScanEmptyHint.setText(R.string.hud_scan_empty_hint)
+                tvScanEmptyHint.visibility = View.VISIBLE
+                return
+            }
+
+            tvScanEmptyHint.visibility = View.GONE
+            cardScannedWifiList.visibility = View.VISIBLE
+
+            val density = resources.displayMetrics.density
+            val maxListHeightPx = (168f * density).toInt()
+            val lp = svScannedWifiList.layoutParams
+            lp.height = if (networks.size > 3) maxListHeightPx else ViewGroup.LayoutParams.WRAP_CONTENT
+            svScannedWifiList.layoutParams = lp
+
+            val padH = (12f * density).toInt()
+            val padV = (10f * density).toInt()
+
+            networks.forEachIndexed { index, network ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(padH, padV, padH, padV)
+                    isClickable = true
+                    isFocusable = true
+                    val typedValue = TypedValue()
+                    theme.resolveAttribute(android.R.attr.selectableItemBackground, typedValue, true)
+                    setBackgroundResource(typedValue.resourceId)
+                }
+
+                val ssidView = TextView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        1f
+                    )
+                    text = network.ssid
+                    textSize = 14f
+                    setTypeface(typeface, Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+
+                val rssiView = TextView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginStart = (8f * density).toInt()
+                    }
+                    text = String.format(Locale.US, "%d dBm", network.rssi)
+                    textSize = 12f
+                    alpha = 0.75f
+                }
+
+                row.addView(ssidView)
+                row.addView(rssiView)
+
+                row.setOnClickListener {
+                    etSsid.setText(network.ssid)
+                    etSsid.setSelection(network.ssid.length)
+                    tilSsid.error = null
+                    if (etPassword.text.isNullOrEmpty()) {
+                        etPassword.requestFocus()
+                        etPassword.post {
+                            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                            imm?.showSoftInput(etPassword, 0)
+                        }
+                    }
+                }
+
+                llScannedWifiContainer.addView(row)
+
+                if (index < networks.lastIndex) {
+                    val divider = View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            1
+                        )
+                        alpha = 0.15f
+                        setBackgroundColor(Color.GRAY)
+                    }
+                    llScannedWifiContainer.addView(divider)
+                }
+            }
+        }
+
+        btnScanWifi.setOnClickListener {
+            btnScanWifi.isEnabled = false
+            layoutScanProgress.visibility = View.VISIBLE
+            tvScanEmptyHint.visibility = View.GONE
+            cardScannedWifiList.visibility = View.GONE
+            llScannedWifiContainer.removeAllViews()
+
+            activeScanJob?.cancel()
+            activeScanJob = lifecycleScope.launch {
+                val result = Esp32HybridTransmitter.scanWifiNetworks(
+                    context = this@MainActivity,
+                    deviceName = pickedName,
+                    deviceAddress = pickedAddress
                 )
-                .setPositiveButton("OK", null)
-                .show()
-            return
+                if (!dialog.isShowing) return@launch
+                btnScanWifi.isEnabled = true
+                layoutScanProgress.visibility = View.GONE
+                when (result) {
+                    is WifiScanResult.Success -> renderScannedNetworks(result.networks)
+                    is WifiScanResult.Failure -> {
+                        cardScannedWifiList.visibility = View.GONE
+                        tvScanEmptyHint.text = result.message
+                        tvScanEmptyHint.visibility = View.VISIBLE
+                    }
+                }
+            }
         }
 
-        val currentStatus = Esp32BluetoothTransmitter.getStatus()
-        val labels = paired.map { "${it.name} (${it.address})" }.toTypedArray()
-        var selectedIdx = paired.indexOfFirst {
-            (currentStatus.deviceAddress.isNotEmpty() &&
-                it.address.equals(currentStatus.deviceAddress, ignoreCase = true)) ||
-                it.name.equals(currentStatus.deviceName, ignoreCase = true)
-        }
-        if (selectedIdx < 0) selectedIdx = 0
-
-        AlertDialog.Builder(this)
-            .setTitle("Select Paired ESP32 Bluetooth")
-            .setSingleChoiceItems(labels, selectedIdx) { dialog, which ->
-                val picked = paired[which]
-                Esp32BluetoothTransmitter.selectDevice(this, picked.name, picked.address)
-                renderActiveTransportUi()
+        dialog.setOnShowListener {
+            dialogStatusJob = lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    HudRepository.hybridStatus.collect { liveStatus ->
+                        val perm = Esp32HybridTransmitter.hasBluetoothConnectPermission(
+                            this@MainActivity
+                        )
+                        tvStatus.text = Esp32HybridTransmitter.buildStatusPillText(liveStatus, perm)
+                    }
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val ssid = etSsid.text?.toString().orEmpty().trim()
+                if (ssid.isEmpty()) {
+                    tilSsid.error = "Enter your phone's Hotspot Name (SSID)"
+                    return@setOnClickListener
+                }
+                tilSsid.error = null
+                didConnect = true
+                activeScanJob?.cancel()
+                val password = etPassword.text?.toString().orEmpty()
+                Esp32HybridTransmitter.saveConfigAndConnect(
+                    context = this,
+                    ssid = ssid,
+                    password = password,
+                    deviceName = pickedName,
+                    deviceAddress = pickedAddress
+                )
+                renderHybridStatusPill()
                 dialog.dismiss()
             }
-            .setNeutralButton("Use \"DisplayESP\" Default") { dialog, _ ->
-                Esp32BluetoothTransmitter.selectDevice(
-                    this,
-                    Esp32BluetoothTransmitter.DEFAULT_DEVICE_NAME,
-                    ""
-                )
-                renderActiveTransportUi()
-                dialog.dismiss()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
+        }
 
-    private fun renderUdpLinkStatus(status: UdpLinkStatus) {
-        tvEsp32ConnectionState.text = status.connectionHeadline()
-        tvEsp32Metrics.text = String.format(
-            Locale.US,
-            "Target: %s:%d  |  Rate: %d pkt/s  |  Last: %d B",
-            status.targetIp,
-            status.targetPort,
-            status.packetsPerSec,
-            status.lastPacketBytes
-        )
-    }
-
-    private fun triggerTestCallAlert5s() {
-        testCallAlertJob?.cancel()
-        HudRepository.callState.value = CallAlertState(
-            isRinging = true,
-            callerLabel = "Rider Buddy"
-        )
-        Esp32BluetoothTransmitter.sendHudFrame(currentPreviewPacket)
-        tvTripStatus.text = "Test Call Alert active (5s): Rider Buddy"
-
-        testCallAlertJob = lifecycleScope.launch {
-            delay(5_000L)
-            HudRepository.callState.value = CallAlertState(isRinging = false)
-            Esp32BluetoothTransmitter.sendHudFrame(currentPreviewPacket)
-            if (!HudRepository.isNavigating.value) {
-                updateSavedTripUi(activeTripSummary)
+        dialog.setOnDismissListener {
+            activeScanJob?.cancel()
+            dialogStatusJob?.cancel()
+            if (!didConnect) {
+                Esp32HybridTransmitter.closeIdleScanSocket()
             }
         }
+        dialog.show()
     }
 
     private fun requestPermissionsAndStartLiveNav() {
@@ -919,19 +1288,61 @@ class MainActivity : AppCompatActivity() {
             pendingStartLiveNavAfterPermission = true
             locationPermissionLauncher.launch(missingPermissions.toTypedArray())
         } else {
+            ensureBackgroundLocationThenStartNav()
+        }
+    }
+
+    private fun hasBackgroundLocationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_BACKGROUND_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun ensureBackgroundLocationThenStartNav() {
+        if (hasBackgroundLocationPermission() || hasPromptedBackgroundLocationThisSession) {
+            startLiveForegroundNavigation()
+            return
+        }
+        hasPromptedBackgroundLocationThisSession = true
+        AlertDialog.Builder(this)
+            .setTitle(R.string.bg_location_dialog_title)
+            .setMessage(R.string.bg_location_dialog_message)
+            .setPositiveButton(R.string.bg_location_btn_allow) { _, _ ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    bgPermissionLaunchElapsedMs = SystemClock.elapsedRealtime()
+                    backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                } else {
+                    startLiveForegroundNavigation()
+                }
+            }
+            .setNeutralButton(R.string.bg_location_btn_settings) { _, _ ->
+                openAppPermissionSettings()
+            }
+            .setNegativeButton(android.R.string.cancel) { _, _ ->
+                startLiveForegroundNavigation()
+            }
+            .show()
+    }
+
+    private fun openAppPermissionSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            "package:$packageName".toUri()
+        )
+        runCatching {
+            appSettingsLauncher.launch(intent)
+        }.onFailure {
             startLiveForegroundNavigation()
         }
     }
 
     private fun startLiveForegroundNavigation() {
         val summary = activeTripSummary ?: return
-        if (HudRepository.transportMode.value == HudTransportMode.WIFI_UDP) {
-            applyEsp32SettingsFromUi()
-        }
-        stopRouteAnimation()
         ContextCompat.startForegroundService(
             this,
-            NavigationForegroundService.startIntent(this, summary.tripId, selectedLiveLeg)
+            NavigationForegroundService.startIntent(this, summary.tripId, TripLeg.OUTBOUND)
         )
         updateLiveNavButtonState(isRunning = true)
         maybePromptIgnoreBatteryOptimizationsOnce()
@@ -954,7 +1365,7 @@ class MainActivity : AppCompatActivity() {
             startActivity(
                 Intent(
                     Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:$packageName")
+                    "package:$packageName".toUri()
                 )
             )
         }
@@ -962,7 +1373,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateLiveNavButtonState(isRunning: Boolean) {
         btnToggleLiveNav.setText(
-            if (isRunning) R.string.btn_stop_live_hud else R.string.btn_start_live_hud
+            if (isRunning) R.string.btn_stop_navigation else R.string.btn_start_navigation
         )
     }
 
@@ -979,6 +1390,21 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 activeTripSummary = latest
                 updateSavedTripUi(latest)
+                if (latest != null && !HudRepository.isNavigating.value && !isStaticOverviewOpen) {
+                    ioExecutor.execute {
+                        val packet = tripRepository.buildOfflinePreviewPacket(
+                            tripId = latest.tripId,
+                            mapZoom = HudRepository.displayConfig.value.mapZoom
+                        )
+                        if (packet != null) {
+                            runOnUiThread {
+                                if (!HudRepository.isNavigating.value && !isStaticOverviewOpen) {
+                                    applyPreviewPacket(packet)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -989,13 +1415,13 @@ class MainActivity : AppCompatActivity() {
         val subject = incoming.getStringExtra(Intent.EXTRA_SUBJECT)
 
         etMapsLink.setText(sharedText)
-        startOfflineRoundTripDownload(sharedText, subject)
+        startOneWayRouteDownload(sharedText, subject)
     }
 
-    private fun startOfflineRoundTripDownload(sharedText: String, subject: String?) {
+    private fun startOneWayRouteDownload(sharedText: String, subject: String?) {
         if (isDownloading) return
         if (sharedText.isBlank()) {
-            tvTripStatus.text = "Share a destination from Google Maps or paste its link first."
+            tvTripStatus.setText(R.string.status_no_trip_saved)
             return
         }
 
@@ -1032,8 +1458,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Unified destination entry point for both the top OpenStreetMap Photon/Nominatim search bar
-     * and Google Maps link / Share -> NavAT intents.
+     * Unified destination entry point for both the OpenStreetMap search bar
+     * and Google Maps link / Share -> NavAT intents. Downloads a single fast one-way route.
      */
     private fun onDestinationSelected(
         lat: Double,
@@ -1075,30 +1501,32 @@ class MainActivity : AppCompatActivity() {
         ioExecutor.execute {
             try {
                 saveHome(homePoint)
-                val summary = tripRepository.downloadAndSaveRoundTrip(
+                val summary = tripRepository.downloadAndSaveOneWayRoute(
                     home = homePoint,
                     destination = resolved
                 ) { statusMsg ->
                     runOnUiThread { tvTripStatus.text = statusMsg }
                 }
 
-                val outboundPacket = tripRepository.buildOfflinePreviewPacket(
+                val routePreviewPacket = tripRepository.buildOfflinePreviewPacket(
                     tripId = summary.tripId,
-                    leg = TripLeg.OUTBOUND
+                    mapZoom = HudRepository.displayConfig.value.mapZoom
                 )
 
                 runOnUiThread {
                     activeTripSummary = summary
-                    selectedLiveLeg = TripLeg.OUTBOUND
                     updateSavedTripUi(summary)
-                    if (outboundPacket != null) {
-                        stopRouteAnimation()
-                        applyPreviewPacket(outboundPacket)
+                    if (routePreviewPacket != null && !isStaticOverviewOpen) {
+                        applyPreviewPacket(routePreviewPacket)
                     }
                     if (HudRepository.isNavigating.value) {
                         ContextCompat.startForegroundService(
                             this,
-                            NavigationForegroundService.startIntent(this, summary.tripId, TripLeg.OUTBOUND)
+                            NavigationForegroundService.startIntent(
+                                this,
+                                summary.tripId,
+                                TripLeg.OUTBOUND
+                            )
                         )
                     }
                 }
@@ -1155,58 +1583,25 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    private fun previewSavedLeg(leg: TripLeg) {
-        val summary = activeTripSummary ?: return
-        ioExecutor.execute {
-            val packet = tripRepository.buildOfflinePreviewPacket(summary.tripId, leg)
-            runOnUiThread {
-                if (packet != null) {
-                    stopRouteAnimation()
-                    applyPreviewPacket(packet)
-                    val legLabel = if (leg == TripLeg.OUTBOUND) "Home → Dest" else "Dest → Home"
-                    tvTripStatus.text = String.format(
-                        Locale.US,
-                        "Offline Preview ($legLabel): %s • %d road lines loaded from SQLite",
-                        summary.destinationName,
-                        packet.backgroundStreetLines.size
-                    )
-                }
-            }
-        }
-    }
-
     private fun updateSavedTripUi(summary: SavedTripSummary?) {
         val hasTrip = summary != null
-        btnPreviewSavedOutbound.isEnabled = hasTrip
-        btnPreviewSavedReturn.isEnabled = hasTrip
+        btnPreviewJourney.isEnabled = hasTrip
         btnToggleLiveNav.isEnabled = hasTrip || HudRepository.isNavigating.value
         if (HudRepository.isNavigating.value) return
 
         if (summary != null) {
-            val outboundKm = summary.outboundDistanceMeters / 1000.0
-            val returnKm = summary.returnDistanceMeters / 1000.0
-            val totalKm = outboundKm + returnKm
-            tvTripStatus.text = if (summary.backgroundStreetsError != null || summary.roadSegmentCount == 0) {
-                String.format(
-                    Locale.US,
-                    "Route saved (background streets unavailable) • %s • %.1f km round trip (%.1f + %.1f km)",
-                    summary.destinationName,
-                    totalKm,
-                    outboundKm,
-                    returnKm
-                )
-            } else {
-                String.format(
-                    Locale.US,
-                    "Saved offline: %s • %.1f km round trip (%.1f + %.1f km) • %d road lines (%dm buffer)",
-                    summary.destinationName,
-                    totalKm,
-                    outboundKm,
-                    returnKm,
-                    summary.roadSegmentCount,
-                    summary.bufferMeters
-                )
-            }
+            val distLabel = OfflineTripRepository.formatDistanceLabel(summary.distanceMeters)
+            val etaLabel = OfflineTripRepository.formatDurationLabel(
+                summary.durationSeconds,
+                summary.distanceMeters
+            )
+            tvTripStatus.text = String.format(
+                Locale.US,
+                "Route ready: %s • %s • ~%s",
+                summary.destinationName,
+                distLabel,
+                etaLabel
+            )
         } else if (tvTripStatus.text.isNullOrBlank()) {
             tvTripStatus.setText(R.string.status_no_trip_saved)
         }
@@ -1243,13 +1638,13 @@ class MainActivity : AppCompatActivity() {
             .addOnFailureListener { exception ->
                 if (exception is ResolvableApiException) {
                     runCatching {
-                        val intentSenderRequest = IntentSenderRequest.Builder(exception.resolution).build()
+                        val intentSenderRequest =
+                            IntentSenderRequest.Builder(exception.resolution).build()
                         locationSettingsLauncher.launch(intentSenderRequest)
                     }.onFailure {
                         requestHomeFixFromService(autoResumePendingDownload)
                     }
                 } else {
-                    // Fallback when Google Play Services location settings check isn't available
                     requestHomeFixFromService(autoResumePendingDownload)
                 }
             }
@@ -1291,14 +1686,15 @@ class MainActivity : AppCompatActivity() {
         saveHome(point)
         etHomeCoords.setText(formatGeoPoint(point))
         if (showStatusText) {
-            tvTripStatus.text = String.format(Locale.US, "Home set from GPS: %s", formatGeoPoint(point))
+            tvTripStatus.text =
+                String.format(Locale.US, "Start set from GPS: %s", formatGeoPoint(point))
         }
 
         if (autoResumePendingDownload) {
             val pendingLink = pendingDownloadAfterGps
             pendingDownloadAfterGps = null
             if (pendingLink != null) {
-                startOfflineRoundTripDownload(pendingLink.first, pendingLink.second)
+                startOneWayRouteDownload(pendingLink.first, pendingLink.second)
                 return
             }
 
@@ -1318,8 +1714,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun hasLocationPermission(): Boolean {
         val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-        val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
-        return fine == PackageManager.PERMISSION_GRANTED || coarse == PackageManager.PERMISSION_GRANTED
+        val coarse =
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+        return fine == PackageManager.PERMISSION_GRANTED ||
+            coarse == PackageManager.PERMISSION_GRANTED
     }
 
     private fun saveHome(home: GeoPoint) {
@@ -1340,92 +1738,61 @@ class MainActivity : AppCompatActivity() {
         return String.format(Locale.US, "%.6f, %.6f", point.lat, point.lng)
     }
 
-    private fun startRouteAnimation() {
-        if (isRoutePlaying) return
-        if (HudRepository.transportMode.value == HudTransportMode.WIFI_UDP) {
-            applyEsp32SettingsFromUi()
-        } else {
-            ensureBtPermissionsThen(onReady = {})
-        }
-        isRoutePlaying = true
-        lastFrameNanos = 0L
-        btnPlayPauseRoute.setText(R.string.btn_pause_route)
-        Choreographer.getInstance().postFrameCallback(frameCallback)
-        fakeUdpFuture?.cancel(false)
-        fakeUdpFuture = fakeUdpExecutor.scheduleWithFixedDelay(
-            {
-                if (isRoutePlaying) {
-                    Esp32BluetoothTransmitter.sendHudFrame(simulator.latestPacket)
-                }
-            },
-            0L,
-            FAKE_ROUTE_UDP_PERIOD_MS,
-            TimeUnit.MILLISECONDS
-        )
-    }
-
-    private fun stopRouteAnimation() {
-        isRoutePlaying = false
-        lastFrameNanos = 0L
-        btnPlayPauseRoute.setText(R.string.btn_play_route)
-        Choreographer.getInstance().removeFrameCallback(frameCallback)
-        fakeUdpFuture?.cancel(false)
-        fakeUdpFuture = null
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (isRoutePlaying) {
-            lastFrameNanos = 0L
-            Choreographer.getInstance().postFrameCallback(frameCallback)
-            if (fakeUdpFuture == null) {
-                fakeUdpFuture = fakeUdpExecutor.scheduleWithFixedDelay(
-                    {
-                        if (isRoutePlaying) {
-                            Esp32BluetoothTransmitter.sendHudFrame(simulator.latestPacket)
-                        }
-                    },
-                    0L,
-                    FAKE_ROUTE_UDP_PERIOD_MS,
-                    TimeUnit.MILLISECONDS
-                )
-            }
-        }
-    }
-
-    override fun onPause() {
-        super.onPause()
-        Choreographer.getInstance().removeFrameCallback(frameCallback)
-        fakeUdpFuture?.cancel(false)
-        fakeUdpFuture = null
-    }
-
     override fun onDestroy() {
         super.onDestroy()
+        stopStaticOverviewPreview()
+        if (!isChangingConfigurations) {
+            Esp32HybridTransmitter.onUiSessionDestroyed()
+        }
         simulatedScreenDialog?.dismiss()
         simulatedScreenDialog = null
         dialogPreviewView = null
         dialogDimensionsView = null
+        dialogStatusView = null
+        dialogCloseButton = null
         pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingHomeRequestId = 0L
         ioExecutor.shutdownNow()
         searchExecutor.shutdownNow()
-        fakeUdpExecutor.shutdownNow()
     }
 
     private fun applyPreviewPacket(packet: MapPacket) {
         currentPreviewPacket = packet
-        simulator.feedLivePacket(packet)
         if (!HudRepository.isNavigating.value && HudRepository.latestPacket.value !== packet) {
             HudRepository.latestPacket.value = packet
         }
         dialogPreviewView?.mapPacket = packet
     }
 
-    private fun showSimulatedScreenDialog() {
+    private fun updateDialogStatusText() {
+        val statusView = dialogStatusView ?: return
+        val status = staticOverviewStatusText
+        if (isStaticOverviewOpen && !status.isNullOrBlank()) {
+            statusView.text = status
+            statusView.visibility = View.VISIBLE
+        } else {
+            statusView.text = ""
+            statusView.visibility = View.GONE
+        }
+    }
+
+    private fun showSimulatedScreenDialog(isStaticOverviewPreview: Boolean) {
         val existing = simulatedScreenDialog
         if (existing != null && existing.isShowing) {
-            dialogPreviewView?.mapPacket = HudRepository.latestPacket.value ?: currentPreviewPacket
+            dialogCloseButton?.setText(
+                if (isStaticOverviewPreview || isStaticOverviewOpen) {
+                    R.string.btn_close_stop_preview
+                } else {
+                    R.string.btn_close_simulated_screen
+                }
+            )
+            dialogPreviewView?.applyDisplayConfig(HudRepository.displayConfig.value)
+            dialogPreviewView?.mapPacket = if (isStaticOverviewOpen) {
+                staticOverviewPacket ?: currentPreviewPacket
+            } else {
+                HudRepository.latestPacket.value ?: currentPreviewPacket
+            }
+            updateDialogStatusText()
             return
         }
 
@@ -1442,17 +1809,25 @@ class MainActivity : AppCompatActivity() {
         val dlgDimensions = dialog.findViewById<TextView>(R.id.tvDialogPreviewDimensions)
         val dlgToggle = dialog.findViewById<MaterialButtonToggleGroup>(R.id.dialogToggleViewMode)
         val dlgScroll = dialog.findViewById<HorizontalScrollView>(R.id.dialogPreviewScrollContainer)
+        val dlgStatus = dialog.findViewById<TextView>(R.id.tvDialogPreviewStatus)
         val dlgClose = dialog.findViewById<MaterialButton>(R.id.btnCloseSimulatedScreen)
 
         dlgPreview.scaleMode = currentScaleMode
-        dlgPreview.cyanLineThicknessPx = currentCyanThicknessPx
-        dlgPreview.mapZoom = currentMapZoom
-        dlgPreview.mapPacket = if (HudRepository.isNavigating.value) {
-            HudRepository.latestPacket.value ?: currentPreviewPacket
-        } else {
-            currentPreviewPacket
+        dlgPreview.applyDisplayConfig(HudRepository.displayConfig.value)
+        dlgPreview.mapPacket = when {
+            isStaticOverviewOpen -> staticOverviewPacket ?: currentPreviewPacket
+            HudRepository.isNavigating.value -> HudRepository.latestPacket.value ?: currentPreviewPacket
+            else -> currentPreviewPacket
         }
         dlgPreview.callAlertState = HudRepository.callState.value
+
+        dlgClose.setText(
+            if (isStaticOverviewPreview || isStaticOverviewOpen) {
+                R.string.btn_close_stop_preview
+            } else {
+                R.string.btn_close_simulated_screen
+            }
+        )
 
         val checkedButtonId = when (currentScaleMode) {
             PreviewScaleMode.REAL_SIZE_1X -> R.id.btnDialogModeRealSize
@@ -1463,21 +1838,29 @@ class MainActivity : AppCompatActivity() {
 
         dialogPreviewView = dlgPreview
         dialogDimensionsView = dlgDimensions
+        dialogStatusView = dlgStatus
+        dialogCloseButton = dlgClose
         simulatedScreenDialog = dialog
         updateDialogDimensionLabel()
+        updateDialogStatusText()
 
         val dialogCollectJob: Job = lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
                     HudRepository.latestPacket.collect { packet ->
-                        if (packet != null) {
+                        if (packet != null && !isStaticOverviewOpen) {
                             dlgPreview.mapPacket = packet
                         }
                     }
                 }
                 launch {
+                    HudRepository.displayConfig.collect { config ->
+                        dlgPreview.applyDisplayConfig(config)
+                    }
+                }
+                launch {
                     HudRepository.isNavigating.collect { navigating ->
-                        if (navigating) {
+                        if (navigating && !isStaticOverviewOpen) {
                             HudRepository.latestPacket.value?.let { dlgPreview.mapPacket = it }
                         }
                     }
@@ -1512,10 +1895,13 @@ class MainActivity : AppCompatActivity() {
 
         dialog.setOnDismissListener {
             dialogCollectJob.cancel()
+            stopStaticOverviewPreview()
             if (simulatedScreenDialog == dialog) {
                 simulatedScreenDialog = null
                 dialogPreviewView = null
                 dialogDimensionsView = null
+                dialogStatusView = null
+                dialogCloseButton = null
             }
         }
 
@@ -1547,35 +1933,5 @@ class MainActivity : AppCompatActivity() {
                 "Fit Width • 240 × 320 grid (nearest-neighbor)"
         }
         dlgDimensions.text = modeLabel
-    }
-
-    private fun updateControlReadouts() {
-        val cyanPx = currentCyanThicknessPx.toInt()
-        val greyPx = HardwareDisplayPreviewView.DEFAULT_GREY_LINE_PX.toInt()
-        val zoom = currentMapZoom
-
-        tvCyanThicknessValue.text = String.format(Locale.US, "%d px", cyanPx)
-        tvMapZoomValue.text = String.format(Locale.US, "%.2f×", zoom)
-
-        tvSpecsSummary.text = String.format(
-            Locale.US,
-            "Canvas: %d × %d px (%.1f × %.1f mm)\n" +
-                "Cyan Route: %d px  |  Grey Street: %d px  |  Map Zoom: %.2f×\n" +
-                "Top Banner: %d px (Turn: %d px, Label: %d px)\n" +
-                "Bottom Bar: %d px (Speed/Km: %d px, Unit: %d px)",
-            HardwareDisplayPreviewView.DISPLAY_WIDTH_PX,
-            HardwareDisplayPreviewView.DISPLAY_HEIGHT_PX,
-            HardwareDisplayPreviewView.PHYSICAL_WIDTH_MM,
-            HardwareDisplayPreviewView.PHYSICAL_HEIGHT_MM,
-            cyanPx,
-            greyPx,
-            zoom,
-            HardwareDisplayPreviewView.TOP_BANNER_HEIGHT_PX.toInt(),
-            HardwareDisplayPreviewView.TURN_DISTANCE_TEXT_PX.toInt(),
-            HardwareDisplayPreviewView.TURN_LABEL_TEXT_PX.toInt(),
-            HardwareDisplayPreviewView.BOTTOM_BAR_HEIGHT_PX.toInt(),
-            HardwareDisplayPreviewView.BOTTOM_VALUE_TEXT_PX.toInt(),
-            HardwareDisplayPreviewView.BOTTOM_UNIT_TEXT_PX.toInt()
-        )
     }
 }

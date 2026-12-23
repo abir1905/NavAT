@@ -40,7 +40,11 @@ object UdpMapSerializer {
             return serializeIncomingCall(packet, sequenceNumber, callState.callerLabel)
         }
 
-        val bgSegments = selectClosestSegments(packet.backgroundStreetLines, MAX_BG_SEGMENTS)
+        val bgSegments = if (packet.alternateRouteLines.isNotEmpty()) {
+            (packet.alternateRouteLines + packet.backgroundStreetLines).take(MAX_BG_SEGMENTS)
+        } else {
+            selectClosestSegments(packet.backgroundStreetLines, MAX_BG_SEGMENTS)
+        }
         val rtSegments = packet.activeRouteLines.take(MAX_RT_SEGMENTS)
 
         val totalBytes = HEADER_BYTES + (bgSegments.size + rtSegments.size) * BYTES_PER_SEGMENT

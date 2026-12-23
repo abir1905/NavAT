@@ -7,7 +7,6 @@ import com.example.navat.data.OfflineTripRepository
 import com.example.navat.data.TripLeg
 import com.example.navat.maps.GeoPoint
 import com.example.navat.maps.OsrmRoutingClient
-import com.example.navat.maps.OverpassRoadClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -26,7 +25,7 @@ class OfflineTripRepositoryInstrumentedTest {
     }
 
     @Test
-    fun parseAndPersistRoundTrip_readsOfflinePreviewPacketFromSqlite() {
+    fun parseAndPersistOneWayRoute_readsPreviewAndPolylineFromSqlite() {
         val osrmJson = """
             {
               "code": "Ok",
@@ -56,52 +55,55 @@ class OfflineTripRepositoryInstrumentedTest {
                       ]
                     }
                   ]
-                }
-              ]
-            }
-        """.trimIndent()
-
-        val overpassJson = """
-            {
-              "elements": [
-                { "type": "node", "id": 10, "lat": 12.9715, "lon": 77.5945 },
-                { "type": "node", "id": 11, "lat": 12.9725, "lon": 77.5955 },
+                },
                 {
-                  "type": "way",
-                  "id": 1001,
-                  "tags": { "highway": "service" },
-                  "nodes": [10, 11]
+                  "distance": 19200.0,
+                  "duration": 1740.0,
+                  "geometry": {
+                    "coordinates": [
+                      [77.5946, 12.9716],
+                      [77.5980, 12.9735],
+                      [77.5966, 12.9750]
+                    ]
+                  },
+                  "legs": []
                 }
               ]
             }
         """.trimIndent()
 
-        val outbound = OsrmRoutingClient.parseOsrmJson(osrmJson)
-        val returnLeg = OsrmRoutingClient.parseOsrmJson(osrmJson)
-        val roads = OverpassRoadClient.parseOverpassWays(overpassJson)
-
+        val route = OsrmRoutingClient.parseOsrmJson(osrmJson)
+        assertEquals(1, route.alternativePolylines.size)
         val repo = OfflineTripRepository(context)
-        val summary = repo.saveRoundTrip(
+        val summary = repo.saveOneWayRoute(
             destinationName = "Test Destination",
             sharedUrl = "https://maps.app.goo.gl/test",
             home = GeoPoint(12.9716, 77.5946),
             destination = GeoPoint(12.9750, 77.5966),
-            outbound = outbound,
-            returnLeg = returnLeg,
-            roadSegments = roads
+            route = route
         )
 
-        assertEquals(18500.0, summary.outboundDistanceMeters, 0.1)
-        assertEquals(1, summary.roadSegmentCount)
+        assertEquals(18500.0, summary.distanceMeters, 0.1)
+        assertEquals(1620.0, summary.durationSeconds, 0.1)
+        assertEquals(3, summary.routePointCount)
+
+        val loadedForNav = repo.loadTripLegForNavigation(summary.tripId, TripLeg.OUTBOUND)
+        assertNotNull(loadedForNav)
+        assertEquals(1, loadedForNav!!.alternativePolylines.size)
+        assertEquals(3, loadedForNav.alternativePolylines[0].size)
 
         val latest = repo.getLatestTripSummary()
         assertNotNull(latest)
         assertEquals("Test Destination", latest!!.destinationName)
+        assertEquals(1620.0, latest.durationSeconds, 0.1)
 
-        val outboundPacket = repo.buildOfflinePreviewPacket(summary.tripId, TripLeg.OUTBOUND)
-        assertNotNull(outboundPacket)
-        assertTrue(outboundPacket!!.activeRouteLines.isNotEmpty())
-        assertTrue(outboundPacket.backgroundStreetLines.isNotEmpty())
+        val loadedPolyline = repo.loadTripPolyline(summary.tripId)
+        assertEquals(3, loadedPolyline.size)
+
+        val routePreviewPacket = repo.buildOfflinePreviewPacket(summary.tripId, TripLeg.OUTBOUND)
+        assertNotNull(routePreviewPacket)
+        assertTrue(routePreviewPacket!!.activeRouteLines.isNotEmpty())
+        assertTrue(routePreviewPacket.backgroundStreetLines.isEmpty())
 
         val photonGeoJson = """
             {
@@ -131,5 +133,50 @@ class OfflineTripRepositoryInstrumentedTest {
         assertEquals(false, com.example.navat.navigation.HudRepository.callState.value.isRinging)
         monitor.dispose()
         monitor.dispose()
+
+        val outGeomWithNodesOverpassJson = """
+            {
+              "remark": "partial memory notice",
+              "elements": [
+                {
+                  "type": "way",
+                  "id": 9991,
+                  "nodes": [101, 102],
+                  "tags": { "highway": "residential" },
+                  "geometry": [
+                    { "lat": 12.9500, "lon": 77.6000 },
+                    { "lat": 12.9510, "lon": 77.6010 }
+                  ]
+                },
+                {
+                  "type": "node",
+                  "id": 201,
+                  "lat": 12.9520,
+                  "lon": 77.6020
+                },
+                {
+                  "type": "node",
+                  "id": 202,
+                  "lat": 12.9530,
+                  "lon": 77.6030
+                },
+                {
+                  "type": "way",
+                  "id": 9992,
+                  "nodes": [201, 202],
+                  "tags": { "highway": "service" }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedOutGeom = com.example.navat.maps.OverpassRoadClient.parseOverpassWays(outGeomWithNodesOverpassJson)
+        assertEquals(2, parsedOutGeom.size)
+        assertEquals("residential", parsedOutGeom[0].highwayType)
+        assertEquals("service", parsedOutGeom[1].highwayType)
+
+        repo.saveTripRoadSegments(summary.tripId, parsedOutGeom)
+        val cachedRoads = repo.loadTripRoadSegments(summary.tripId)
+        assertEquals(2, cachedRoads.size)
+        assertEquals(9991L, cachedRoads[0].osmWayId)
     }
 }

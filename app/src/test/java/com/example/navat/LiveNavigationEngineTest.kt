@@ -4,15 +4,20 @@ import com.example.navat.maps.GeoPoint
 import com.example.navat.maps.OsmRoadSegment
 import com.example.navat.navigation.HeadingFusionEngine
 import com.example.navat.navigation.HudRepository
+import com.example.navat.navigation.LIVE_MAX_BG_SEGS
+import com.example.navat.navigation.LIVE_MAX_RT_SEGS
 import com.example.navat.navigation.LiveNavigationTelemetry
 import com.example.navat.navigation.NavigationLiveState
 import com.example.navat.navigation.NearestRoadMatch
 import com.example.navat.navigation.OffRouteRecoveryTracker
 import com.example.navat.navigation.PrecomputedRoute
 import com.example.navat.navigation.RecoveryMode
+import com.example.navat.navigation.RoadPolyline
 import com.example.navat.navigation.RoadProjector
 import com.example.navat.navigation.RouteProgressTracker
+import com.example.navat.navigation.StaticRouteOverviewProjector
 import com.example.navat.navigation.StoredManeuver
+import com.example.navat.streaming.UdpMapSerializer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -270,14 +275,22 @@ class LiveNavigationEngineTest {
     }
 
     @Test
-    fun headingFusionEngine_holdsGpsHeadingWhenStoppedAndBlendsCompassOnlyBeforeFirstFix() {
+    fun headingFusionEngine_usesCompassBelow6KmhWithDeadbandAndGpsAbove6Kmh() {
         val engine = HeadingFusionEngine()
-        // Before any GPS heading is acquired, low-speed rotation vector blends gently from 0 -> 120
-        val blendedInitial = engine.onCompassAzimuth(120.0f)
-        assertTrue("Expected initial compass blend between 0 and 120, got $blendedInitial", blendedInitial > 0.0f && blendedInitial <= 120.0f)
+        // Initial stationary compass heading seeds immediately
+        val initial = engine.onCompassAzimuth(120.0f)
+        assertEquals(120.0f, initial, 0.001f)
         assertFalse(engine.hasValidGpsHeading)
 
-        // Once GPS heading >= 6 km/h is acquired (heading 180 deg)...
+        // Sub-0.5 deg jitter must be ignored by deadband
+        val afterJitter = engine.onCompassAzimuth(120.3f)
+        assertEquals(120.0f, afterJitter, 0.001f)
+
+        // Rotation beyond deadband uses shortest-arc alpha = 0.38f (120 -> 140 => 127.6)
+        val rotated = engine.onCompassAzimuth(140.0f)
+        assertEquals(127.6f, rotated, 0.01f)
+
+        // Once riding >= 6 km/h (18 km/h, bearing 180 deg), GPS bearing takes over and compass is ignored
         engine.onLocationFix(
             point = GeoPoint(12.9000, 77.5000),
             hasSpeed = true,
@@ -287,6 +300,8 @@ class LiveNavigationEngineTest {
             elapsedMs = 1_000L
         )
         assertTrue(engine.hasValidGpsHeading)
+        val ignoredWhileRiding = engine.onCompassAzimuth(15.0f)
+        assertEquals(engine.currentHeadingDeg, ignoredWhileRiding, 0.001f)
 
         // Slow down to standstill (0 km/h < 6.0 km/h) across several updates so smoothed speed drops below 6 km/h
         var elapsed = 2_000L
@@ -303,12 +318,13 @@ class LiveNavigationEngineTest {
         }
         assertTrue(engine.smoothedSpeedKmh < HeadingFusionEngine.GPS_HEADING_SPEED_THRESHOLD_KMH)
 
+        // Now stationary (< 6.0 km/h): compass actively rotates map smoothly again!
         val beforeCompass = engine.currentHeadingDeg
-        assertTrue("Expected heading converged near 180 deg, got $beforeCompass", beforeCompass in 178.0f..181.0f)
-
-        // Compass spike at traffic light must NOT scramble the held GPS heading
-        val heldAtSignal = engine.onCompassAzimuth(15.0f)
-        assertEquals(beforeCompass, heldAtSignal, 0.001f)
+        val rotatedStationary = engine.onCompassAzimuth(220.0f)
+        assertTrue(
+            "Expected stationary compass rotation toward 220 deg from $beforeCompass, got $rotatedStationary",
+            rotatedStationary > beforeCompass
+        )
     }
 
     @Test
@@ -403,5 +419,254 @@ class LiveNavigationEngineTest {
         )
         // Still <= 4.0s since stationarySinceElapsedMs=16_000? 20_100 - 16_000 = 4_100 > 4_000 -> starts decaying!
         assertTrue("Expected speed decay after > 4s within < 1.5m, got $coarseIgnored", coarseIgnored < hold2)
+    }
+
+    @Test
+    fun roadProjector_scalesProjectedCoordinatesByMapZoomForEsp32AndTracksDownloadedRoutePlayer() {
+        val poly = listOf(
+            GeoPoint(12.9000, 77.5000),
+            GeoPoint(12.9020, 77.5000),
+            GeoPoint(12.9020, 77.5020)
+        )
+        val maneuvers = listOf(
+            StoredManeuver(poly[0], TurnArrowType.STRAIGHT, 222.0, "Start"),
+            StoredManeuver(poly[1], TurnArrowType.RIGHT, 217.0, "Right Rd")
+        )
+
+        val (packet1x, _) = RoadProjector.projectFrame(
+            riderPosition = poly[0],
+            compassHeadingDeg = 0f,
+            speedKmh = 40,
+            routePolyline = poly,
+            routeManeuvers = maneuvers,
+            nearbyRoadSegments = emptyList(),
+            mapZoom = 1.0f
+        )
+        val (packet2x, _) = RoadProjector.projectFrame(
+            riderPosition = poly[0],
+            compassHeadingDeg = 0f,
+            speedKmh = 40,
+            routePolyline = poly,
+            routeManeuvers = maneuvers,
+            nearbyRoadSegments = emptyList(),
+            mapZoom = 2.0f
+        )
+        assertEquals(1.0f, packet1x.bakedZoom, 0.001f)
+        assertEquals(2.0f, packet2x.bakedZoom, 0.001f)
+
+        val dy1 = kotlin.math.abs(packet1x.activeRouteLines[0].endY - HardwareDisplayPreviewView.RIDER_ANCHOR_Y_PX)
+        val dy2 = kotlin.math.abs(packet2x.activeRouteLines[0].endY - HardwareDisplayPreviewView.RIDER_ANCHOR_Y_PX)
+        assertEquals(dy1 * 2.0f, dy2, 1.0f)
+
+        // Verify DownloadedRoutePreviewPlayer animates forward with decreasing distance and zoom
+        val player = DownloadedRoutePreviewPlayer(poly, maneuvers)
+        val frame0 = player.buildPacketAtCurrent(mapZoom = 1.5f)
+        val frame1 = player.step(deltaSeconds = 1.0f, mapZoom = 1.5f)
+        assertEquals(1.5f, frame1.bakedZoom, 0.001f)
+        assertTrue(frame1.activeRouteLines.isNotEmpty())
+        assertTrue(player.currentDistanceMeters > 0.0)
+        assertTrue(frame1.distanceToNextTurnMeters < frame0.distanceToNextTurnMeters)
+
+        // Verify the 5 RouteColorPresets exact hex codes
+        assertEquals(
+            listOf("#00E8FF", "#00FF88", "#FFD600", "#FF6D00", "#FF2E93"),
+            HudRepository.ROUTE_COLOR_PRESETS.map { it.hex }
+        )
+    }
+
+    @Test
+    fun staticRouteOverviewProjector_fitsViewportCapsSegmentsAndSerializesMp() {
+        val primary = (0..80).map { i ->
+            GeoPoint(12.9500 + i * 0.001, 77.5500 + kotlin.math.sin(i * 0.2) * 0.01)
+        }
+        val alt1 = (0..30).map { i ->
+            GeoPoint(12.9500 + i * 0.00266, 77.5420 + kotlin.math.cos(i * 0.1) * 0.005)
+        }
+        val roads = (0..60).map { i ->
+            OsmRoadSegment(
+                osmWayId = 1000L + i,
+                highwayType = if (i % 2 == 0) "primary" else "secondary",
+                startLat = 12.9500 + (i % 20) * 0.003,
+                startLng = 77.5400,
+                endLat = 12.9520 + (i % 20) * 0.003,
+                endLng = 77.5650
+            )
+        }
+
+        val packet = StaticRouteOverviewProjector.project(
+            primaryPolyline = primary,
+            alternativePolylines = listOf(alt1),
+            surroundingRoads = roads,
+            destinationName = "Nandi Hills",
+            totalDistanceMeters = 18_500.0,
+            totalDurationSeconds = 1_620.0
+        )
+
+        assertNotNull(packet)
+        packet!!
+        assertTrue(packet.isStaticOverview)
+        assertEquals("ROUTE PREVIEW", packet.bannerLabelOverride)
+        assertEquals("Nandi Hills", packet.overviewSubtitle)
+        assertEquals("18.5 km", packet.overviewDistanceText)
+        assertEquals("27 min", packet.overviewDurationText)
+        assertTrue(packet.activeRouteLines.size in 1..StaticRouteOverviewProjector.MAX_RT_SEGS)
+        assertTrue(packet.alternateRouteLines.isNotEmpty())
+        assertTrue(
+            packet.alternateRouteLines.size + packet.backgroundStreetLines.size <=
+                StaticRouteOverviewProjector.MAX_BG_SEGS
+        )
+
+        // All primary & alternate vertices lie inside viewport (x: 14..226, y: 66..272)
+        for (seg in packet.activeRouteLines + packet.alternateRouteLines) {
+            assertTrue(seg.startX in 13.9f..226.1f && seg.endX in 13.9f..226.1f)
+            assertTrue(seg.startY in 65.9f..272.1f && seg.endY in 65.9f..272.1f)
+        }
+        assertNotNull(packet.overviewStartPoint)
+        assertNotNull(packet.overviewEndPoint)
+
+        // Serialization packs alternate + background into bgSegs <= 40 and primary into rtSegs <= 25
+        val mp = UdpMapSerializer.serialize(packet, sequenceNumber = 1)
+        val bgCount = mp[10].toInt() and 0xFF
+        val rtCount = mp[11].toInt() and 0xFF
+        assertTrue(bgCount <= UdpMapSerializer.MAX_BG_SEGMENTS)
+        assertEquals(packet.alternateRouteLines.size + packet.backgroundStreetLines.size, bgCount)
+        assertEquals(packet.activeRouteLines.size, rtCount)
+    }
+
+    @Test
+    fun liveViewportProjection_cohenSutherlandClipsDropsSub2PxStubsAndPrioritizes40ClosestAndIntersections() {
+        assertEquals(40, LIVE_MAX_BG_SEGS)
+        assertEquals(25, LIVE_MAX_RT_SEGS)
+
+        // Direct Cohen-Sutherland bounds checks on 240 x 220 viewport (y = 55..275)
+        assertNull(RoadProjector.clipLineCohenSutherland(20f, 10f, 200f, 45f)) // above top banner
+        assertNull(RoadProjector.clipLineCohenSutherland(10f, 285f, 150f, 315f)) // below bottom bar
+        val clippedEdge = RoadProjector.clipLineCohenSutherland(-20f, 100f, 120f, 100f)!!
+        assertEquals(0f, clippedEdge.startX, 0.01f)
+        assertEquals(120f, clippedEdge.endX, 0.01f)
+        assertEquals(100f, clippedEdge.startY, 0.01f)
+
+        val rider = GeoPoint(12.9000, 77.5000)
+        // Dense 55-vertex route extending 500 m North -> tests viewport clip & <= 25 route segments
+        val denseRoute = (0..55).map { idx ->
+            GeoPoint(12.9000 + idx * 0.00008, 77.5000 + if (idx % 2 == 0) 0.0 else 0.00003)
+        }
+
+        val roadPolylines = mutableListOf<RoadPolyline>()
+        // Off-screen road completely behind rider (south > 50m -> y > 275): must be clipped out
+        roadPolylines += RoadPolyline(
+            osmWayId = 1L,
+            highwayType = "residential",
+            points = listOf(GeoPoint(12.8992, 77.4995), GeoPoint(12.8992, 77.5005))
+        )
+        // Tiny sub-2-pixel stub right ahead (~0.5 m -> < 1 px): must be dropped
+        roadPolylines += RoadPolyline(
+            osmWayId = 2L,
+            highwayType = "service",
+            points = listOf(GeoPoint(12.900200, 77.500000), GeoPoint(12.900205, 77.500000))
+        )
+        // Connected intersection pair ~85 m ahead ahead-left (shares exact vertex across two ways)
+        val junctionPt = GeoPoint(12.90075, 77.49980)
+        roadPolylines += RoadPolyline(
+            osmWayId = 3001L,
+            highwayType = "secondary",
+            points = listOf(GeoPoint(12.90075, 77.49950), junctionPt)
+        )
+        roadPolylines += RoadPolyline(
+            osmWayId = 3002L,
+            highwayType = "residential",
+            points = listOf(junctionPt, GeoPoint(12.90095, 77.49980))
+        )
+        // Fill > 50 visible roads at various offsets ahead of rider (within 300 m / 240x220 viewport)
+        for (i in 0..55) {
+            val lat = 12.90005 + (i % 14) * 0.00007
+            val lngShift = ((i / 14) - 1.5) * 0.00025
+            roadPolylines += RoadPolyline(
+                osmWayId = 4000L + i,
+                highwayType = "residential",
+                points = listOf(
+                    GeoPoint(lat, 77.5000 + lngShift),
+                    GeoPoint(lat + 0.00003, 77.50015 + lngShift)
+                )
+            )
+        }
+
+        val (livePacket, _) = RoadProjector.projectLiveFrame(
+            riderPosition = rider,
+            compassHeadingDeg = 0f,
+            speedKmh = 25,
+            routePolyline = denseRoute,
+            routeManeuvers = emptyList(),
+            roadPolylines = roadPolylines,
+            mapZoom = 1.0f
+        )
+
+        assertTrue(livePacket.backgroundStreetLines.size <= LIVE_MAX_BG_SEGS)
+        assertEquals(LIVE_MAX_BG_SEGS, livePacket.backgroundStreetLines.size)
+        assertTrue(livePacket.activeRouteLines.size in 1..LIVE_MAX_RT_SEGS)
+
+        // All packed background & route segments lie strictly within (0..240, 55..275) and are >= 2 px
+        for (seg in livePacket.backgroundStreetLines) {
+            assertTrue(seg.startX in 0f..240f && seg.endX in 0f..240f)
+            assertTrue(seg.startY in 55f..275f && seg.endY in 55f..275f)
+            val len = kotlin.math.hypot((seg.endX - seg.startX).toDouble(), (seg.endY - seg.startY).toDouble())
+            assertTrue("Expected >= 2 px segment after stub filter, got $len", len >= 1.99)
+        }
+        for (seg in livePacket.activeRouteLines) {
+            assertTrue(seg.startX in 0f..240f && seg.endX in 0f..240f)
+            assertTrue(seg.startY in 55f..275f && seg.endY in 55f..275f)
+        }
+
+        // Serializes cleanly within ESP32 600-byte UDP packet limit (12 + 65 * 8 = 532 bytes)
+        val udpBytes = UdpMapSerializer.serialize(livePacket, sequenceNumber = 42)
+        assertTrue(udpBytes.size <= 600)
+        assertEquals(LIVE_MAX_BG_SEGS, udpBytes[10].toInt() and 0xFF)
+        assertTrue((udpBytes[11].toInt() and 0xFF) in 1..LIVE_MAX_RT_SEGS)
+
+        // Explicit tie-break check: 39 closer roads + 1 isolated dead-end at ~95m + connected intersection at ~105m.
+        // The 40th slot must pick the connected intersection over the isolated non-intersecting segment.
+        val sparseCompeteRoads = mutableListOf<RoadPolyline>()
+        for (k in 0 until 39) {
+            val lat = 12.90005 + (k % 13) * 0.00004
+            val lngShift = ((k / 13) - 1) * 0.00018
+            sparseCompeteRoads += RoadPolyline(
+                osmWayId = 5000L + k,
+                highwayType = "residential",
+                points = listOf(GeoPoint(lat, 77.5000 + lngShift), GeoPoint(lat + 0.00002, 77.50008 + lngShift))
+            )
+        }
+        // Isolated non-intersecting horizontal segment ~95m East-ahead
+        val isolatedSegLat = 12.90070
+        sparseCompeteRoads += RoadPolyline(
+            osmWayId = 6001L,
+            highwayType = "service",
+            points = listOf(GeoPoint(isolatedSegLat, 77.50045), GeoPoint(isolatedSegLat, 77.50055))
+        )
+        // Connected intersection ~105m North (y_px < isolated y_px -> smaller riderDistSq*0.55)
+        val intPt = GeoPoint(12.90095, 77.50000)
+        sparseCompeteRoads += RoadPolyline(
+            osmWayId = 6002L,
+            highwayType = "secondary",
+            points = listOf(GeoPoint(12.90095, 77.49988), intPt)
+        )
+        sparseCompeteRoads += RoadPolyline(
+            osmWayId = 6003L,
+            highwayType = "residential",
+            points = listOf(intPt, GeoPoint(12.90105, 77.50000))
+        )
+        val (priorityPacket, _) = RoadProjector.projectLiveFrame(
+            riderPosition = rider,
+            compassHeadingDeg = 0f,
+            speedKmh = 25,
+            routePolyline = denseRoute,
+            routeManeuvers = emptyList(),
+            roadPolylines = sparseCompeteRoads
+        )
+        assertEquals(LIVE_MAX_BG_SEGS, priorityPacket.backgroundStreetLines.size)
+        // Intersection at (12.90095, 77.50000) has screenX ~= 120f; isolated stub is far right (screenX > 190f)
+        assertTrue(
+            "Expected connected intersection near center x=120 to win 40th slot",
+            priorityPacket.backgroundStreetLines.any { kotlin.math.abs(it.endX - 120f) < 5f && it.endY < 75f }
+        )
     }
 }

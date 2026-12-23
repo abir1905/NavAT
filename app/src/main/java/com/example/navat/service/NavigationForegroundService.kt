@@ -1,6 +1,7 @@
 package com.example.navat.service
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -18,7 +19,9 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -26,6 +29,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -35,22 +39,28 @@ import com.example.navat.data.LoadedTripLegData
 import com.example.navat.data.OfflineTripRepository
 import com.example.navat.data.TripLeg
 import com.example.navat.maps.GeoPoint
-import com.example.navat.maps.OsmRoadSegment
 import com.example.navat.maps.OsrmRoutingClient
 import com.example.navat.maps.OverpassRoadClient
 import com.example.navat.navigation.HeadingFusionEngine
 import com.example.navat.navigation.HomeFixResult
 import com.example.navat.navigation.HudRepository
 import com.example.navat.navigation.LiveNavigationTelemetry
+import com.example.navat.navigation.LiveTileFetchCoordinator
+import com.example.navat.navigation.LocalRoadTileCache
 import com.example.navat.navigation.NavigationLiveState
 import com.example.navat.navigation.OffRouteRecoveryTracker
 import com.example.navat.navigation.PrecomputedRoute
 import com.example.navat.navigation.RecoveryMode
+import com.example.navat.navigation.RoadPolyline
 import com.example.navat.navigation.RoadProjector
+import com.example.navat.navigation.RouteBoundingBox
 import com.example.navat.navigation.RouteProgressMatch
 import com.example.navat.navigation.RouteProgressTracker
+import com.example.navat.navigation.StaticRouteOverviewProjector
 import com.example.navat.navigation.StoredManeuver
-import com.example.navat.streaming.Esp32BluetoothTransmitter
+import com.example.navat.navigation.TileFetchAction
+import com.example.navat.navigation.mergeRoadPolylines
+import com.example.navat.streaming.Esp32HybridTransmitter
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.Granularity
 import com.google.android.gms.location.LocationCallback
@@ -58,20 +68,39 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Foreground Service (`FOREGROUND_SERVICE_TYPE_LOCATION`) that keeps GPS (1-5 Hz),
- * compass/gyroscope (50 Hz), and the 50 Hz (20 ms) road projection + hybrid off-route
- * recovery loop running uninterrupted even when the phone screen is locked in a pocket.
+ * Foreground Service (`FOREGROUND_SERVICE_TYPE_LOCATION`) that keeps GPS (1 Hz),
+ * compass/gyroscope (`SENSOR_DELAY_GAME`), and the steady 30 Hz (33 ms) road projection + UDP
+ * send loop running uninterrupted inside its own [serviceScope] even when the phone screen is
+ * locked.
  */
 class NavigationForegroundService : Service(), SensorEventListener {
+
+    private data class NavLocationSnapshot(
+        val location: Location,
+        val position: GeoPoint,
+        val progress: RouteProgressMatch,
+        val speedKmh: Int
+    )
 
     companion object {
         const val ACTION_START = "com.example.navat.action.START_NAV"
@@ -81,19 +110,21 @@ class NavigationForegroundService : Service(), SensorEventListener {
         const val EXTRA_LEG = "extra_leg"
         const val EXTRA_HOME_REQUEST_ID = "extra_home_request_id"
 
+        private const val LOCK_DIAG_TAG = "NavAT_LOCK"
+        private const val TILE_LOG_TAG = "NavAT_TILE"
         private const val CHANNEL_ID = "navat_navigation_channel"
         private const val NOTIFICATION_ID = 240320
         private const val ALERT_NOTIFICATION_ID = 240321
 
-        private const val LOOP_PERIOD_MS = 20L // 50 Hz
+        private const val LOOP_PERIOD_MS = 33L // ~30 Hz fixed-rate pacing
+        private const val NO_COMPASS_AZIMUTH_BITS = -1
+        private const val DIAG_LOG_INTERVAL_MS = 1_000L
+        private const val TILE_POLL_INTERVAL_MS = 1_500L
+        private const val GPS_WAKE_THRESHOLD_METERS = 50.0
         private const val GPS_INTERVAL_MS = 1_000L // 1 Hz hardware GNSS cadence
-        private const val GPS_MIN_INTERVAL_MS = 500L
-        private const val GPS_PRIORITY_WINDOW_MS = 3_000L
-        private const val SENSOR_PERIOD_US = 20_000 // 50 updates/sec
-        private const val WAKE_LOCK_TAG = "NavAT:PocketNavGpsLock"
-        private const val SQLITE_CACHE_RADIUS_METERS = 550.0
-        private const val SQLITE_REFRESH_MOVE_METERS = 65.0
-        private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
+        private const val GPS_PRIORITY_WINDOW_MS = 1_500L
+        private const val WAKE_LOCK_TAG = "NavAT::NavWakeLock"
+        private const val WIFI_LOCK_TAG = "NavAT::NavWifiLock"
         private const val WAKE_LOCK_CHECK_INTERVAL_MS = 60_000L
         private const val LOCATION_WATCHDOG_TIMEOUT_MS = 60_000L
         private const val PERMISSION_RECHECK_INTERVAL_MS = 5_000L
@@ -126,26 +157,46 @@ class NavigationForegroundService : Service(), SensorEventListener {
     private lateinit var locationManager: LocationManager
     private lateinit var fusedLocationClient: FusedLocationProviderClient
     private lateinit var connectivityManager: ConnectivityManager
+    private lateinit var wifiManager: WifiManager
     private lateinit var notificationManager: NotificationManager
 
     private val wakeLockLock = Any()
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
     @Volatile
     private var isNavigationActive = false
     private var lastWakeLockCheckElapsedMs = 0L
-    private var loopExecutor: ScheduledExecutorService? = null
-    private var loopFuture: ScheduledFuture<*>? = null
-    private var rerouteExecutor: ExecutorService? = null
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val overpassScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var navLoopJob: Job? = null
+    private var diagnosticJob: Job? = null
+    private var overpassFetchJob: Job? = null
+    private var rerouteJob: Job? = null
+    private var locationRegisterJob: Job? = null
+
     private var gpsThread: HandlerThread? = null
     private var gpsHandler: Handler? = null
+    private var sensorThread: HandlerThread? = null
+    private var sensorHandler: Handler? = null
 
     private val offRouteTracker = OffRouteRecoveryTracker()
     private val routeProgressTracker = RouteProgressTracker()
     private val headingEngine = HeadingFusionEngine()
     private val rerouteInFlight = AtomicBoolean(false)
-
-    @Volatile
-    private var latestProgressMatch: RouteProgressMatch? = null
+    private val isValidatedOnline = AtomicBoolean(false)
+    private val isNetworkCallbackRegistered = AtomicBoolean(false)
+    private val compassEventCount = AtomicLong(0L)
+    private val latestRawCompassAzimuthBits = AtomicInteger(NO_COMPASS_AZIMUTH_BITS)
+    private val latestLocationSnapshot = AtomicReference<NavLocationSnapshot?>(null)
+    private val roadSnapshotRef = AtomicReference<List<RoadPolyline>>(emptyList())
+    private val lastVisibleBgSegsCount = AtomicInteger(0)
+    private val tileWakeSignal = Channel<Unit>(Channel.CONFLATED)
+    private val tileCoordinator = LiveTileFetchCoordinator()
+    private val localTileCache: LocalRoadTileCache by lazy {
+        OfflineTripRepository.getSharedLocalTileCache(this)
+    }
 
     // Active trip state loaded from local SQLite
     @Volatile
@@ -167,21 +218,23 @@ class NavigationForegroundService : Service(), SensorEventListener {
     private var routeManeuvers: List<StoredManeuver> = emptyList()
 
     @Volatile
-    private var cachedRoadSegments: List<OsmRoadSegment> = emptyList()
-    private var lastDbQueryCenter: GeoPoint? = null
+    private var basePreviewPolylines: List<RoadPolyline> = emptyList()
+
+    @Volatile
+    private var overviewRouteBbox: RouteBoundingBox? = null
+
+    @Volatile
+    private var lastWakeGpsPos: GeoPoint? = null
 
     // Live GPS & hybrid heading state
-    @Volatile
-    private var currentPosition: GeoPoint? = null
-
-    @Volatile
-    private var currentSpeedKmh: Int = 0
-
     @Volatile
     private var lastGpsFixElapsedMs: Long = 0L
 
     @Volatile
     private var lastGpsAccuracyMeters: Float = 0f
+
+    @Volatile
+    private var lastAcceptedLocationElapsedNanos: Long = 0L
 
     @Volatile
     private var lastValidLocationFixElapsedMs: Long = 0L
@@ -216,6 +269,27 @@ class NavigationForegroundService : Service(), SensorEventListener {
         onLocationFix(location)
     }
 
+    private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            updateValidatedConnectivity(connectivityManager.getNetworkCapabilities(network))
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            updateValidatedConnectivity(networkCapabilities)
+        }
+
+        override fun onLost(network: Network) {
+            val activeCaps = connectivityManager.activeNetwork?.let {
+                connectivityManager.getNetworkCapabilities(it)
+            }
+            updateValidatedConnectivity(activeCaps)
+        }
+
+        override fun onUnavailable() {
+            updateValidatedConnectivity(null)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         repository = OfflineTripRepository(this)
@@ -223,14 +297,15 @@ class NavigationForegroundService : Service(), SensorEventListener {
         locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        wifiManager = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
         notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
         createNotificationChannel()
         callStateMonitor = CallStateMonitor(this)
-        Esp32BluetoothTransmitter.initConfig(this)
+        HudRepository.loadDisplayConfig(this)
+        Esp32HybridTransmitter.initConfig(this)
         ensureGpsLooper()
-        loopExecutor = Executors.newSingleThreadScheduledExecutor()
-        rerouteExecutor = Executors.newSingleThreadExecutor()
+        ensureSensorHandler()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -249,7 +324,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
         val legName = intent?.getStringExtra(EXTRA_LEG) ?: TripLeg.OUTBOUND.dbValue
         val leg = runCatching { TripLeg.valueOf(legName) }.getOrDefault(TripLeg.OUTBOUND)
 
-        val initialNotif = buildNotification("Starting 50 Hz GPS & heading tracking…")
+        val initialNotif = buildNotification("Starting navigation tracking…")
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
@@ -263,68 +338,108 @@ class NavigationForegroundService : Service(), SensorEventListener {
 
     private fun foregroundServiceTypes(): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
-        val hasBtConnect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.BLUETOOTH_CONNECT
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.BLUETOOTH
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-        return if (hasBtConnect) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-        } else {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-        }
+        return ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startNavigationSession(requestedTripId: Long, leg: TripLeg) {
-        val loaded = loadTripFromSqlite(requestedTripId, leg)
-        if (loaded == null) {
-            NavigationLiveState.markStopped("No saved offline route in SQLite. Download a round trip first.")
-            stopNavigationAndSelf()
+        if (!hasLocationPermission()) {
+            handleLocationPermissionRevoked()
             return
         }
 
-        activeTripId = loaded.tripId
-        activeLeg = loaded.leg
-        destinationName = loaded.destinationName
-        legTarget = loaded.legTarget
-        routePolyline = loaded.polyline
-        routeManeuvers = loaded.maneuvers
-        routeProgressTracker.setRoute(PrecomputedRoute.from(loaded.polyline, loaded.maneuvers))
-        latestProgressMatch = null
+        navLoopJob?.cancel()
+        navLoopJob = null
+        diagnosticJob?.cancel()
+        diagnosticJob = null
+        overpassFetchJob?.cancel()
+        overpassFetchJob = null
+        rerouteJob?.cancel()
+        rerouteJob = null
+        locationRegisterJob?.cancel()
+        locationRegisterJob = null
+
+        latestLocationSnapshot.set(null)
+        latestRawCompassAzimuthBits.set(NO_COMPASS_AZIMUTH_BITS)
         headingEngine.reset()
-        currentSpeedKmh = 0
+        compassEventCount.set(0L)
         currentHeadingDeg = 0f
         lastGpsFixElapsedMs = 0L
         lastGpsAccuracyMeters = 0f
+        lastAcceptedLocationElapsedNanos = 0L
         offRouteTracker.reset()
-        lastDbQueryCenter = null
-        isNavigationActive = true
+        tileCoordinator.reset()
+        basePreviewPolylines = emptyList()
+        overviewRouteBbox = null
+        lastWakeGpsPos = null
+        roadSnapshotRef.set(emptyList())
+        lastVisibleBgSegsCount.set(0)
+        registerConnectivityMonitor()
+
         val nowElapsed = SystemClock.elapsedRealtime()
         lastWakeLockCheckElapsedMs = nowElapsed
         lastValidLocationFixElapsedMs = nowElapsed
         lastPermissionCheckElapsedMs = nowElapsed
         isLocationSignalLost = false
+        isNavigationActive = true
         notificationManager.cancel(ALERT_NOTIFICATION_ID)
-        HudRepository.isNavigating.value = true
-        Esp32BluetoothTransmitter.setNavigationActive(this, true)
 
-        acquirePartialWakeLock()
+        // Start compass sensors & locks immediately so TYPE_ROTATION_VECTOR warms up while trip loads.
+        registerCompassSensors()
+        acquirePowerAndWifiLocks()
         callStateMonitor.start()
-        seedInitialPosition(loaded.polyline.first())
-        registerSensors50Hz()
-        if (!registerLocationUpdates()) {
-            return
+
+        navLoopJob = serviceScope.launch {
+            val loaded = loadTripFromSqlite(requestedTripId, leg)
+            if (loaded == null) {
+                NavigationLiveState.markStopped(
+                    "No saved offline route in SQLite. Download a round trip first."
+                )
+                stopNavigationAndSelf()
+                return@launch
+            }
+            if (!isActive || !isNavigationActive) return@launch
+
+            activeTripId = loaded.tripId
+            activeLeg = loaded.leg
+            destinationName = loaded.destinationName
+            legTarget = loaded.legTarget
+            routePolyline = loaded.polyline
+            routeManeuvers = loaded.maneuvers
+            routeProgressTracker.setRoute(PrecomputedRoute.from(loaded.polyline, loaded.maneuvers))
+
+            // Initialize roadSnapshotRef IMMEDIATELY from in-memory Preview Journey + warm tiles
+            // so the 30 Hz UDP loop starts without waiting for disk I/O or network calls.
+            val overviewBbox = StaticRouteOverviewProjector.computePaddedBoundingBox(
+                primaryPolyline = loaded.polyline,
+                alternativePolylines = loaded.alternativePolylines
+            )
+            overviewRouteBbox = overviewBbox
+            val memPreview = repository.loadInMemorySurroundingPolylines(loaded.tripId, overviewBbox)
+            val memTiles = localTileCache.snapshotAllMemoryTiles()
+            basePreviewPolylines = memPreview
+            roadSnapshotRef.set(mergeRoadPolylines(memPreview, memTiles))
+
+            HudRepository.loadDisplayConfig(this@NavigationForegroundService)
+            HudRepository.isNavigating.value = true
+            Esp32HybridTransmitter.setNavigationActive(this@NavigationForegroundService, true)
+
+            // Seed atomic Location + RouteProgress snapshot immediately without waiting for GPS,
+            // disk road-cache I/O, or Overpass.
+            seedInitialPosition(loaded.polyline.first())
+
+            locationRegisterJob = serviceScope.launch {
+                registerLocationUpdates()
+            }
+            startLockDiagnosticLoop()
+            startAsyncTileCoordinator(
+                tripId = loaded.tripId,
+                bbox = overviewBbox
+            )
+
+            runSteady30HzLoop()
         }
-        start50HzLoop()
     }
 
     private fun loadTripFromSqlite(requestedTripId: Long, leg: TripLeg): LoadedTripLegData? {
@@ -357,33 +472,86 @@ class NavigationForegroundService : Service(), SensorEventListener {
             runCatching {
                 locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                     ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                    ?: locationManager.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
             }.getOrNull()
         } else {
             null
         }
 
-        val initialPoint = lastKnown
+        val lastValidPoint = lastKnown
             ?.let { GeoPoint(it.latitude, it.longitude) }
             ?.takeIf { it.isValid() }
-            ?: routeStart
 
-        currentPosition = initialPoint
-        latestProgressMatch = routeProgressTracker.updateProgress(initialPoint)
-        refreshRoadCacheIfNeeded(initialPoint, force = true)
+        val initialPoint = lastValidPoint ?: routeStart
+        val initialLocation = if (lastKnown != null && lastValidPoint != null) {
+            lastKnown
+        } else {
+            Location("seed").apply {
+                latitude = initialPoint.lat
+                longitude = initialPoint.lng
+                time = System.currentTimeMillis()
+                elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+            }
+        }
+
+        val initialProgress = routeProgressTracker.updateProgress(initialPoint)
+        latestLocationSnapshot.set(
+            NavLocationSnapshot(
+                location = initialLocation,
+                position = initialPoint,
+                progress = initialProgress,
+                speedKmh = 0
+            )
+        )
     }
 
-    private fun registerSensors50Hz() {
+    private fun ensureSensorHandler(): Handler {
+        val existingThread = sensorThread
+        val existingHandler = sensorHandler
+        if (existingThread != null && existingThread.isAlive && existingHandler != null) {
+            return existingHandler
+        }
+        val created = HandlerThread("NavSensorThread").apply { start() }
+        sensorThread = created
+        return Handler(created.looper).also { sensorHandler = it }
+    }
+
+    private fun registerCompassSensors() {
         sensorManager.unregisterListener(this)
+        lastAccelValues = null
+        lastMagnetValues = null
+        val handler = ensureSensorHandler()
         val rotationVector = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-            ?: sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
 
         if (rotationVector != null) {
-            sensorManager.registerListener(this, rotationVector, SENSOR_PERIOD_US)
+            sensorManager.registerListener(
+                this,
+                rotationVector,
+                SensorManager.SENSOR_DELAY_GAME,
+                0,
+                handler
+            )
         } else {
             val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
             val mag = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
-            if (accel != null) sensorManager.registerListener(this, accel, SENSOR_PERIOD_US)
-            if (mag != null) sensorManager.registerListener(this, mag, SENSOR_PERIOD_US)
+            if (accel != null) {
+                sensorManager.registerListener(
+                    this,
+                    accel,
+                    SensorManager.SENSOR_DELAY_GAME,
+                    0,
+                    handler
+                )
+            }
+            if (mag != null) {
+                sensorManager.registerListener(
+                    this,
+                    mag,
+                    SensorManager.SENSOR_DELAY_GAME,
+                    0,
+                    handler
+                )
+            }
         }
     }
 
@@ -408,7 +576,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
         }
 
         val emitResult = { pt: GeoPoint? ->
-            val fallback = pt ?: currentPosition?.takeIf { it.isValid() }
+            val fallback = pt ?: latestLocationSnapshot.get()?.position?.takeIf { it.isValid() }
             HudRepository.homeFixResult.value = if (fallback != null) {
                 HomeFixResult(requestId = requestId, point = fallback)
             } else {
@@ -510,8 +678,9 @@ class NavigationForegroundService : Service(), SensorEventListener {
             }
 
             val fusedRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, GPS_INTERVAL_MS)
-                .setMinUpdateIntervalMillis(GPS_MIN_INTERVAL_MS)
+                .setMinUpdateIntervalMillis(GPS_INTERVAL_MS)
                 .setMaxUpdateDelayMillis(0L)
+                .setMaxUpdateAgeMillis(0L)
                 .setGranularity(Granularity.GRANULARITY_FINE)
                 .setWaitForAccurateLocation(false)
                 .build()
@@ -554,21 +723,38 @@ class NavigationForegroundService : Service(), SensorEventListener {
         if (!point.isValid()) return
 
         val nowElapsed = SystemClock.elapsedRealtime()
+        val locElapsedNanos = location.elapsedRealtimeNanos
         val isGpsProvider = location.provider == LocationManager.GPS_PROVIDER
         val gpsAgeMs = nowElapsed - lastGpsFixElapsedMs
 
+        // Always pick the freshest fix between Fused and GPS_PROVIDER.
+        if (locElapsedNanos > 0L && lastAcceptedLocationElapsedNanos > 0L) {
+            if (locElapsedNanos < lastAcceptedLocationElapsedNanos) {
+                return
+            }
+            if (locElapsedNanos == lastAcceptedLocationElapsedNanos && !isGpsProvider) {
+                return
+            }
+        }
+
         if (!isGpsProvider && lastGpsFixElapsedMs > 0L && gpsAgeMs <= GPS_PRIORITY_WINDOW_MS) {
+            val strictlyFresher = locElapsedNanos > 0L &&
+                lastAcceptedLocationElapsedNanos > 0L &&
+                (locElapsedNanos - lastAcceptedLocationElapsedNanos) > 500_000_000L
             val strictlyBetterFused = location.provider == "fused" &&
                 location.hasAccuracy() &&
                 location.accuracy <= 10f &&
                 (lastGpsAccuracyMeters <= 0f || location.accuracy < lastGpsAccuracyMeters - 2f) &&
                 location.hasSpeed() &&
                 location.speed > HeadingFusionEngine.MIN_DOPPLER_SPEED_MPS
-            if (!strictlyBetterFused) {
+            if (!strictlyFresher && !strictlyBetterFused) {
                 return
             }
         }
 
+        if (locElapsedNanos > 0L) {
+            lastAcceptedLocationElapsedNanos = locElapsedNanos
+        }
         lastValidLocationFixElapsedMs = nowElapsed
         if (isLocationSignalLost) {
             isLocationSignalLost = false
@@ -578,8 +764,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
             lastGpsFixElapsedMs = nowElapsed
             lastGpsAccuracyMeters = if (location.hasAccuracy()) location.accuracy else 0f
         }
-        currentPosition = point
-        latestProgressMatch = routeProgressTracker.updateProgress(point)
+        val progress = routeProgressTracker.updateProgress(point)
 
         val (speedKmh, headingDeg) = headingEngine.onLocationFix(
             point = point,
@@ -591,22 +776,37 @@ class NavigationForegroundService : Service(), SensorEventListener {
             hasAccuracy = location.hasAccuracy(),
             accuracyMeters = location.accuracy
         )
-        currentSpeedKmh = speedKmh
+        latestLocationSnapshot.set(
+            NavLocationSnapshot(
+                location = location,
+                position = point,
+                progress = progress,
+                speedKmh = speedKmh
+            )
+        )
         currentHeadingDeg = headingDeg
+
+        val prevWake = lastWakeGpsPos
+        if (prevWake == null || OverpassRoadClient.haversineMeters(prevWake, point) >= GPS_WAKE_THRESHOLD_METERS) {
+            lastWakeGpsPos = point
+            tileWakeSignal.trySend(Unit)
+        }
     }
 
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
-            Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GAME_ROTATION_VECTOR -> {
+            Sensor.TYPE_ROTATION_VECTOR -> {
+                compassEventCount.incrementAndGet()
                 SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
                 SensorManager.getOrientation(rotationMatrix, orientationAngles)
-                updateSmoothedHeading(orientationAngles[0])
+                updateRawCompassHeading(orientationAngles[0])
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 lastAccelValues = event.values.copyOf()
                 computeAccelMagHeading()
             }
             Sensor.TYPE_MAGNETIC_FIELD -> {
+                compassEventCount.incrementAndGet()
                 lastMagnetValues = event.values.copyOf()
                 computeAccelMagHeading()
             }
@@ -620,43 +820,92 @@ class NavigationForegroundService : Service(), SensorEventListener {
         val mag = lastMagnetValues ?: return
         if (SensorManager.getRotationMatrix(rotationMatrix, null, accel, mag)) {
             SensorManager.getOrientation(rotationMatrix, orientationAngles)
-            updateSmoothedHeading(orientationAngles[0])
+            updateRawCompassHeading(orientationAngles[0])
         }
     }
 
-    private fun updateSmoothedHeading(azimuthRadians: Float) {
+    private fun updateRawCompassHeading(azimuthRadians: Float) {
         val deg = ((Math.toDegrees(azimuthRadians.toDouble()) + 360.0) % 360.0).toFloat()
-        currentHeadingDeg = headingEngine.onCompassAzimuth(deg)
+        if (deg.isFinite()) {
+            latestRawCompassAzimuthBits.set(java.lang.Float.floatToRawIntBits(deg))
+        }
     }
 
-    private fun start50HzLoop() {
-        loopFuture?.cancel(false)
-        loopFuture = loopExecutor?.scheduleWithFixedDelay(
-            { runProjectionTick() },
-            0L,
-            LOOP_PERIOD_MS,
-            TimeUnit.MILLISECONDS
-        )
+    private suspend fun runSteady30HzLoop() {
+        val ctx = currentCoroutineContext()
+        var nextTickElapsedMs = SystemClock.elapsedRealtime()
+        while (ctx.isActive && isNavigationActive) {
+            runCatching {
+                runProjectionTick()
+            }
+            nextTickElapsedMs += LOOP_PERIOD_MS
+            val nowMs = SystemClock.elapsedRealtime()
+            val sleepMs = nextTickElapsedMs - nowMs
+            if (sleepMs > 0L) {
+                delay(sleepMs)
+            } else {
+                // Re-anchor instead of bursting catch-up frames into the hotspot Wi-Fi queue.
+                if (sleepMs < -LOOP_PERIOD_MS) {
+                    nextTickElapsedMs = nowMs
+                }
+                yield()
+            }
+        }
+    }
+
+    private fun startLockDiagnosticLoop() {
+        diagnosticJob?.cancel()
+        diagnosticJob = serviceScope.launch {
+            while (isActive && isNavigationActive) {
+                val nowMs = SystemClock.elapsedRealtime()
+                val gpsAgeMs = if (lastValidLocationFixElapsedMs > 0L) {
+                    (nowMs - lastValidLocationFixElapsedMs).coerceAtLeast(0L)
+                } else {
+                    -1L
+                }
+                val wakeHeld = synchronized(wakeLockLock) { wakeLock?.isHeld == true }
+                Log.d(
+                    LOCK_DIAG_TAG,
+                    String.format(
+                        Locale.US,
+                        "gpsAgeMs=%d compassCount=%d heading=%.1f udpTxCount=%d btActive=%b wakeHeld=%b ip=%s",
+                        gpsAgeMs,
+                        compassEventCount.get(),
+                        currentHeadingDeg,
+                        Esp32HybridTransmitter.getUdpTxCount(),
+                        Esp32HybridTransmitter.isBluetoothActive(),
+                        wakeHeld,
+                        Esp32HybridTransmitter.getEsp32Ip() ?: "none"
+                    )
+                )
+                delay(DIAG_LOG_INTERVAL_MS)
+            }
+        }
     }
 
     private fun runProjectionTick() {
-        val pos = currentPosition ?: return
+        val snapshot = latestLocationSnapshot.get() ?: return
+        val pos = snapshot.position
         val tripId = activeTripId
         if (tripId <= 0L) return
 
-        refreshRoadCacheIfNeeded(pos, force = false)
-
-        val streets = cachedRoadSegments
+        val nowMs = SystemClock.elapsedRealtime()
+        val online = isValidatedOnline.get()
+        val roadPolylines = roadSnapshotRef.get()
         val polyline = routePolyline
         val maneuvers = routeManeuvers
-        val heading = currentHeadingDeg
-        val speed = currentSpeedKmh
 
-        val progress = latestProgressMatch ?: routeProgressTracker.updateProgress(pos)
-        val nowMs = SystemClock.elapsedRealtime()
+        val rawCompassBits = latestRawCompassAzimuthBits.get()
+        if (rawCompassBits != NO_COMPASS_AZIMUTH_BITS) {
+            headingEngine.onCompassAzimuth(java.lang.Float.intBitsToFloat(rawCompassBits))
+        }
+        val heading = headingEngine.currentHeadingDeg
+        currentHeadingDeg = heading
+        val speed = snapshot.speedKmh
+        val progress = snapshot.progress
         if (nowMs - lastWakeLockCheckElapsedMs >= WAKE_LOCK_CHECK_INTERVAL_MS) {
             lastWakeLockCheckElapsedMs = nowMs
-            acquirePartialWakeLock()
+            acquirePowerAndWifiLocks()
         }
         if (nowMs - lastPermissionCheckElapsedMs >= PERMISSION_RECHECK_INTERVAL_MS) {
             lastPermissionCheckElapsedMs = nowMs
@@ -678,7 +927,6 @@ class NavigationForegroundService : Service(), SensorEventListener {
                 lastNotificationUpdateMs = 0L
             }
         }
-        val online = isOnline()
         val recovery = offRouteTracker.evaluate(
             distanceToRouteMeters = progress.distanceToRouteMeters,
             nowMs = nowMs,
@@ -690,38 +938,50 @@ class NavigationForegroundService : Service(), SensorEventListener {
         }
 
         val nearestRoad = if (recovery.shouldPointToNearestRoad) {
-            RoadProjector.findNearestRoadPoint(pos, streets, polyline)
+            RoadProjector.findNearestRoadPointFromPolylines(pos, roadPolylines, polyline)
         } else {
             null
         }
 
-        val (packet, _) = RoadProjector.projectFrame(
+        val (packet, _) = RoadProjector.projectLiveFrame(
             riderPosition = pos,
             compassHeadingDeg = heading,
             speedKmh = speed,
             routePolyline = polyline,
             routeManeuvers = maneuvers,
-            nearbyRoadSegments = streets,
+            roadPolylines = roadPolylines,
             recoveryMatch = nearestRoad,
             isOfflineRecoveryActive = recovery.shouldPointToNearestRoad,
-            precomputedProgress = progress
+            precomputedProgress = progress,
+            mapZoom = HudRepository.displayConfig.value.mapZoom
         )
 
-        Esp32BluetoothTransmitter.sendHudFrame(packet)
+        lastVisibleBgSegsCount.set(packet.backgroundStreetLines.size)
+        Esp32HybridTransmitter.sendHudFrameOnIo(packet)
         HudRepository.latestPacket.value = packet
 
-        val legLabel = if (activeLeg == TripLeg.OUTBOUND) "Outbound" else "Return"
+        val legLabel = "Route"
         val statusMsg = if (isLocationSignalLost) {
             "Location signal lost — check location permission and GPS settings"
         } else {
             when (recovery.mode) {
-                RecoveryMode.ON_ROUTE -> String.format(
-                    Locale.US,
-                    "50Hz Pocket Nav ($legLabel • %s) • %d roads within 300m • Hdg %.0f°",
-                    destinationName,
-                    packet.backgroundStreetLines.size,
-                    heading
-                )
+                RecoveryMode.ON_ROUTE -> if (online) {
+                    String.format(
+                        Locale.US,
+                        "Nav (%s) • Live • Online Tiles (%d segs) • Hdg %.0f°",
+                        destinationName,
+                        packet.backgroundStreetLines.size,
+                        heading
+                    )
+                } else {
+                    String.format(
+                        Locale.US,
+                        "Nav (%s) • Live • Offline Cache (%d segs) • Hdg %.0f°",
+                        destinationName,
+                        packet.backgroundStreetLines.size,
+                        heading
+                    )
+                }
                 RecoveryMode.OFF_ROUTE_GRACE_PERIOD -> String.format(
                     Locale.US,
                     "Off-route %.0fm (%.1fs)…",
@@ -778,19 +1038,199 @@ class NavigationForegroundService : Service(), SensorEventListener {
         }
     }
 
-    private fun refreshRoadCacheIfNeeded(center: GeoPoint, force: Boolean) {
-        val lastCenter = lastDbQueryCenter
-        val movedEnough = lastCenter == null ||
-            OverpassRoadClient.haversineMeters(lastCenter, center) >= SQLITE_REFRESH_MOVE_METERS
-        if (!force && !movedEnough) return
+    /**
+     * Runs strictly inside [overpassScope] (independent `SupervisorJob() + Dispatchers.IO`),
+     * completely decoupled from the 30 Hz UDP loop and [Esp32HybridTransmitter].
+     *
+     * Hydrates the full saved Preview Journey polylines on background I/O (if not already warm in
+     * memory) and fetches ~500 m local high-detail tiles via `OverpassRoadClient` (serialized by
+     * `overpassMutex`) only when validated online, displaced > 250 m, and >= 10 s elapsed.
+     */
+    private fun startAsyncTileCoordinator(
+        tripId: Long,
+        bbox: RouteBoundingBox?
+    ) {
+        overpassFetchJob?.cancel()
+        overpassFetchJob = overpassScope.launch {
+            if (basePreviewPolylines.isEmpty()) {
+                val diskPreview = runCatching {
+                    repository.loadCachedSurroundingPolylines(tripId, bbox)
+                }.getOrDefault(emptyList())
+                if (diskPreview.isNotEmpty() && isNavigationActive && activeTripId == tripId) {
+                    basePreviewPolylines = diskPreview
+                    val merged = mergeRoadPolylines(diskPreview, localTileCache.snapshotAllMemoryTiles())
+                    roadSnapshotRef.set(merged)
+                    logTileEvent(
+                        mode = if (isValidatedOnline.get()) "online" else "offline",
+                        cellKey = "preview",
+                        cache = "hit",
+                        fetchedWays = 0,
+                        mergedTotal = merged.size
+                    )
+                }
+            }
 
-        val loaded = repository.queryNearbyRoadSegments(
-            tripId = activeTripId,
-            center = center,
-            radiusMeters = SQLITE_CACHE_RADIUS_METERS
+            var lastLoggedOfflineCell: String? = null
+            while (isActive && isNavigationActive && activeTripId == tripId) {
+                val snap = latestLocationSnapshot.get()
+                if (snap != null) {
+                    val gpsPos = snap.position
+                    val online = isValidatedOnline.get()
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val lookaheadCenter = OverpassRoadClient.computeLookaheadTileCenter(
+                        position = gpsPos,
+                        speedKmh = snap.speedKmh,
+                        headingDeg = currentHeadingDeg
+                    )
+                    when (
+                        val action = tileCoordinator.evaluate(
+                            gpsPos = gpsPos,
+                            lookaheadCenter = lookaheadCenter,
+                            isValidatedOnline = online,
+                            nowElapsedMs = nowMs,
+                            tileCache = localTileCache
+                        )
+                    ) {
+                        is TileFetchAction.SkipOffline -> {
+                            if (lastLoggedOfflineCell != action.cellKey) {
+                                lastLoggedOfflineCell = action.cellKey
+                                logTileEvent(
+                                    mode = "offline",
+                                    cellKey = action.cellKey,
+                                    cache = "miss",
+                                    fetchedWays = 0,
+                                    mergedTotal = roadSnapshotRef.get().size
+                                )
+                            }
+                        }
+
+                        is TileFetchAction.ReuseCachedTile -> {
+                            lastLoggedOfflineCell = null
+                            val merged = mergeRoadPolylines(
+                                base = basePreviewPolylines,
+                                overlay = localTileCache.snapshotAllMemoryTiles()
+                            )
+                            roadSnapshotRef.set(merged)
+                            logTileEvent(
+                                mode = if (online) "online" else "offline",
+                                cellKey = action.cellKey,
+                                cache = "hit",
+                                fetchedWays = 0,
+                                mergedTotal = merged.size
+                            )
+                        }
+
+                        is TileFetchAction.FetchFromOverpass -> {
+                            lastLoggedOfflineCell = null
+                            try {
+                                val fetched = OverpassRoadClient.fetchLocalTilePolylinesSuspend(action.fetchCenter)
+                                val doneMs = SystemClock.elapsedRealtime()
+                                tileCoordinator.onFetchSucceeded(action.cellKey, gpsPos, doneMs)
+                                if (fetched.isNotEmpty()) {
+                                    localTileCache.put(action.cellKey, fetched)
+                                }
+                                if (isNavigationActive && activeTripId == tripId) {
+                                    val merged = mergeRoadPolylines(
+                                        base = basePreviewPolylines,
+                                        overlay = localTileCache.snapshotAllMemoryTiles()
+                                    )
+                                    if (merged.isNotEmpty()) {
+                                        roadSnapshotRef.set(merged)
+                                    }
+                                    logTileEvent(
+                                        mode = "online",
+                                        cellKey = action.cellKey,
+                                        cache = "miss",
+                                        fetchedWays = fetched.size,
+                                        mergedTotal = roadSnapshotRef.get().size
+                                    )
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                val failMs = SystemClock.elapsedRealtime()
+                                val retryAfterSec = OverpassRoadClient.extractRetryAfterSeconds(e)
+                                tileCoordinator.onFetchFailed(failMs, retryAfterSec)
+                                logTileEvent(
+                                    mode = if (isValidatedOnline.get()) "online" else "offline",
+                                    cellKey = action.cellKey,
+                                    cache = "miss",
+                                    fetchedWays = 0,
+                                    mergedTotal = roadSnapshotRef.get().size,
+                                    error = e.javaClass.simpleName
+                                )
+                            }
+                        }
+
+                        TileFetchAction.HoldExisting -> Unit
+                    }
+                }
+
+                withTimeoutOrNull(TILE_POLL_INTERVAL_MS) {
+                    tileWakeSignal.receive()
+                }
+            }
+        }
+    }
+
+    private fun logTileEvent(
+        mode: String,
+        cellKey: String,
+        cache: String,
+        fetchedWays: Int,
+        mergedTotal: Int,
+        error: String? = null
+    ) {
+        val visible = lastVisibleBgSegsCount.get()
+        val msg = if (error.isNullOrBlank()) {
+            "mode=$mode cell=$cellKey cache=$cache fetchedWays=$fetchedWays mergedTotal=$mergedTotal visibleClipped=$visible"
+        } else {
+            "mode=$mode cell=$cellKey cache=$cache fetchedWays=$fetchedWays mergedTotal=$mergedTotal visibleClipped=$visible error=$error"
+        }
+        runCatching { Log.i(TILE_LOG_TAG, msg) }
+    }
+
+    private fun registerConnectivityMonitor() {
+        updateValidatedConnectivity(
+            connectivityManager.activeNetwork?.let { connectivityManager.getNetworkCapabilities(it) }
         )
-        cachedRoadSegments = loaded
-        lastDbQueryCenter = center
+        if (isNetworkCallbackRegistered.compareAndSet(false, true)) {
+            runCatching {
+                connectivityManager.registerDefaultNetworkCallback(defaultNetworkCallback)
+            }.onFailure {
+                isNetworkCallbackRegistered.set(false)
+            }
+        }
+    }
+
+    private fun unregisterConnectivityMonitor() {
+        if (isNetworkCallbackRegistered.compareAndSet(true, false)) {
+            runCatching {
+                connectivityManager.unregisterNetworkCallback(defaultNetworkCallback)
+            }
+        }
+    }
+
+    private fun updateValidatedConnectivity(caps: NetworkCapabilities?) {
+        val validated = hasValidatedInternet(caps)
+        val prev = isValidatedOnline.getAndSet(validated)
+        if (prev != validated) {
+            runCatching {
+                Log.i(
+                    TILE_LOG_TAG,
+                    "mode=${if (validated) "online" else "offline"} connectivity_changed mergedTotal=${roadSnapshotRef.get().size} visibleClipped=${lastVisibleBgSegsCount.get()}"
+                )
+            }
+            if (validated) {
+                tileWakeSignal.trySend(Unit)
+            }
+        }
+    }
+
+    private fun hasValidatedInternet(caps: NetworkCapabilities?): Boolean {
+        return caps != null &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
     private fun triggerSilentOnlineReroute(fromPosition: GeoPoint) {
@@ -799,7 +1239,7 @@ class NavigationForegroundService : Service(), SensorEventListener {
         val targetLeg = activeLeg
         val targetDest = legTarget
 
-        rerouteExecutor?.execute {
+        rerouteJob = serviceScope.launch {
             try {
                 val freshRoute = OsrmRoutingClient.fetchRoute(fromPosition, targetDest)
                 if (activeTripId == targetTripId && activeLeg == targetLeg && freshRoute.polyline.size >= 2) {
@@ -810,7 +1250,9 @@ class NavigationForegroundService : Service(), SensorEventListener {
                     routePolyline = freshRoute.polyline
                     routeManeuvers = rerouteManeuvers
                     routeProgressTracker.setRoute(PrecomputedRoute.from(freshRoute.polyline, rerouteManeuvers))
-                    latestProgressMatch = routeProgressTracker.updateProgress(fromPosition)
+                    latestLocationSnapshot.updateAndGet { cur ->
+                        cur?.copy(progress = routeProgressTracker.updateProgress(cur.position))
+                    }
                     offRouteTracker.reset()
                 }
             } catch (_: Exception) {
@@ -821,33 +1263,50 @@ class NavigationForegroundService : Service(), SensorEventListener {
         }
     }
 
-    private fun isOnline(): Boolean {
-        val network = connectivityManager.activeNetwork ?: return false
-        val caps = connectivityManager.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }
-
-    private fun acquirePartialWakeLock() {
+    @SuppressLint("WakelockTimeout")
+    private fun acquirePowerAndWifiLocks() {
         synchronized(wakeLockLock) {
             if (!isNavigationActive) return
-            val existing = wakeLock
-            if (existing != null && existing.isHeld) return
-            val lock = existing ?: run {
-                val pm = getSystemService(POWER_SERVICE) as PowerManager
-                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
-                    setReferenceCounted(false)
-                }.also { wakeLock = it }
+            val existingWake = wakeLock
+            if (existingWake == null || !existingWake.isHeld) {
+                val lock = existingWake ?: run {
+                    val pm = getSystemService(POWER_SERVICE) as PowerManager
+                    pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                        setReferenceCounted(false)
+                    }.also { wakeLock = it }
+                }
+                lock.acquire()
             }
-            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+
+            val existingWifi = wifiLock
+            if (existingWifi == null || !existingWifi.isHeld) {
+                val wLock = existingWifi ?: run {
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiManager.createWifiLock(mode, WIFI_LOCK_TAG).apply {
+                        setReferenceCounted(false)
+                    }.also { wifiLock = it }
+                }
+                runCatching { wLock.acquire() }
+            }
         }
     }
 
-    private fun releasePartialWakeLock() {
+    private fun releasePowerAndWifiLocks() {
         synchronized(wakeLockLock) {
             wakeLock?.let {
                 if (it.isHeld) it.release()
             }
             wakeLock = null
+
+            wifiLock?.let {
+                if (it.isHeld) runCatching { it.release() }
+            }
+            wifiLock = null
         }
     }
 
@@ -897,8 +1356,25 @@ class NavigationForegroundService : Service(), SensorEventListener {
 
     private fun stopNavigationAndSelf() {
         isNavigationActive = false
-        loopFuture?.cancel(true)
-        loopFuture = null
+        unregisterConnectivityMonitor()
+        navLoopJob?.cancel()
+        navLoopJob = null
+        diagnosticJob?.cancel()
+        diagnosticJob = null
+        overpassFetchJob?.cancel()
+        overpassFetchJob = null
+        rerouteJob?.cancel()
+        rerouteJob = null
+        locationRegisterJob?.cancel()
+        locationRegisterJob = null
+        latestLocationSnapshot.set(null)
+        latestRawCompassAzimuthBits.set(NO_COMPASS_AZIMUTH_BITS)
+        tileCoordinator.reset()
+        basePreviewPolylines = emptyList()
+        overviewRouteBbox = null
+        lastWakeGpsPos = null
+        roadSnapshotRef.set(emptyList())
+        lastVisibleBgSegsCount.set(0)
         callStateMonitor.stop()
         sensorManager.unregisterListener(this)
         runCatching {
@@ -906,8 +1382,8 @@ class NavigationForegroundService : Service(), SensorEventListener {
             locationManager.removeUpdates(gpsListener)
             locationManager.removeUpdates(networkListener)
         }
-        releasePartialWakeLock()
-        Esp32BluetoothTransmitter.setNavigationActive(this, false)
+        releasePowerAndWifiLocks()
+        Esp32HybridTransmitter.setNavigationActive(this, false)
         NavigationLiveState.markStopped()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -915,8 +1391,27 @@ class NavigationForegroundService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         isNavigationActive = false
-        loopFuture?.cancel(true)
-        loopFuture = null
+        unregisterConnectivityMonitor()
+        navLoopJob?.cancel()
+        navLoopJob = null
+        diagnosticJob?.cancel()
+        diagnosticJob = null
+        overpassFetchJob?.cancel()
+        overpassFetchJob = null
+        rerouteJob?.cancel()
+        rerouteJob = null
+        locationRegisterJob?.cancel()
+        locationRegisterJob = null
+        latestLocationSnapshot.set(null)
+        latestRawCompassAzimuthBits.set(NO_COMPASS_AZIMUTH_BITS)
+        tileCoordinator.reset()
+        serviceScope.cancel()
+        overpassScope.cancel()
+        basePreviewPolylines = emptyList()
+        overviewRouteBbox = null
+        lastWakeGpsPos = null
+        roadSnapshotRef.set(emptyList())
+        lastVisibleBgSegsCount.set(0)
         callStateMonitor.dispose()
         sensorManager.unregisterListener(this)
         runCatching {
@@ -924,13 +1419,14 @@ class NavigationForegroundService : Service(), SensorEventListener {
             locationManager.removeUpdates(gpsListener)
             locationManager.removeUpdates(networkListener)
         }
-        releasePartialWakeLock()
-        loopExecutor?.shutdownNow()
-        rerouteExecutor?.shutdownNow()
+        releasePowerAndWifiLocks()
         gpsThread?.quitSafely()
         gpsThread = null
         gpsHandler = null
-        Esp32BluetoothTransmitter.setNavigationActive(this, false)
+        sensorThread?.quitSafely()
+        sensorThread = null
+        sensorHandler = null
+        Esp32HybridTransmitter.setNavigationActive(this, false)
         if (NavigationLiveState.isRunning()) {
             NavigationLiveState.markStopped()
         }

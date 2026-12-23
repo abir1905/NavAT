@@ -3,17 +3,19 @@ package com.example.navat.navigation
 import com.example.navat.maps.GeoPoint
 import com.example.navat.maps.OverpassRoadClient
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.roundToInt
 
 /**
- * Computes smoothed speed and hybrid GPS-bearing heading immune to camera OIS magnets
- * and scooter electrical/steel interference:
+ * Computes smoothed speed and hybrid heading immune to camera OIS magnets and scooter
+ * electrical/steel interference while riding:
  * - When smoothed speed >= 6.0 km/h, uses GPS course heading exclusively (`location.bearing`
  *   or bearing computed from displacement >= 3.0 m) and ignores magnetometer/rotation-vector.
- * - When speed < 6.0 km/h, holds the last valid GPS heading once acquired (falling back gently
- *   to `TYPE_ROTATION_VECTOR` only before any valid GPS bearing has been seen).
+ * - When smoothed speed < 6.0 km/h, actively uses live compass azimuth with shortest-arc
+ *   circular smoothing (`alpha = 0.38f` per 30 Hz tick) and a `0.5°` deadband so the map rotates
+ *   responsively when stationary or testing in hand.
  * - Smooths heading transitions via shortest-arc circular interpolation across 0°/360°.
  */
 class HeadingFusionEngine {
@@ -30,7 +32,8 @@ class HeadingFusionEngine {
         const val STATIONARY_DECAY_DELAY_MS = 4_000L
         const val SPEED_SMOOTHING_ALPHA = 0.45f
         private const val GPS_HEADING_SMOOTHING_ALPHA = 0.35f
-        private const val COMPASS_HEADING_SMOOTHING_ALPHA = 0.20f
+        const val COMPASS_HEADING_SMOOTHING_ALPHA = 0.38f
+        const val COMPASS_DEADBAND_DEG = 0.5f
         private const val EARTH_METERS_PER_LAT_DEG = 111_320.0
 
         fun normalizeDegrees(deg: Float): Float = ((deg % 360f) + 360f) % 360f
@@ -58,12 +61,15 @@ class HeadingFusionEngine {
 
     private val lock = Any()
 
+    @Volatile
     var smoothedSpeedKmh: Float = 0f
         private set
 
+    @Volatile
     var currentHeadingDeg: Float = 0f
         private set
 
+    @Volatile
     var hasValidGpsHeading: Boolean = false
         private set
 
@@ -207,13 +213,6 @@ class HeadingFusionEngine {
                         alpha = GPS_HEADING_SMOOTHING_ALPHA
                     )
                 }
-            } else if (hasValidGpsHeading) {
-                // Stopped or below 6 km/h: hold last valid GPS heading, immune to magnetic interference.
-                currentHeadingDeg = interpolateHeadingDeg(
-                    currentDeg = currentHeadingDeg,
-                    targetDeg = lastValidGpsHeadingDeg,
-                    alpha = GPS_HEADING_SMOOTHING_ALPHA
-                )
             }
 
             return smoothedSpeedKmh.roundToInt().coerceAtLeast(0) to currentHeadingDeg
@@ -221,25 +220,28 @@ class HeadingFusionEngine {
     }
 
     /**
-     * Blends gently with rotation-vector compass ONLY when speed < 6.0 km/h AND
-     * no valid GPS bearing has been acquired yet. Ignored once riding or after GPS bearing is set.
+     * Actively updates heading from live compass azimuth (`0..360°`) when speed < 6.0 km/h
+     * using shortest-arc circular smoothing (`alpha = 0.38f`) and a `0.5°` deadband.
+     * Ignored when riding at or above 6.0 km/h so magnets/electrical noise cannot scramble heading.
      */
     fun onCompassAzimuth(azimuthDeg: Float): Float {
         synchronized(lock) {
-            if (hasValidGpsHeading || smoothedSpeedKmh >= GPS_HEADING_SPEED_THRESHOLD_KMH) {
+            if (smoothedSpeedKmh >= GPS_HEADING_SPEED_THRESHOLD_KMH) {
                 return currentHeadingDeg
             }
             val target = normalizeDegrees(azimuthDeg)
-            currentHeadingDeg = if (!hasAnyHeading) {
+            if (!hasAnyHeading) {
                 hasAnyHeading = true
-                target
-            } else {
-                interpolateHeadingDeg(
-                    currentDeg = currentHeadingDeg,
-                    targetDeg = target,
-                    alpha = COMPASS_HEADING_SMOOTHING_ALPHA
-                )
+                currentHeadingDeg = target
+                return currentHeadingDeg
             }
+            val delta = shortestArcDeltaDeg(currentHeadingDeg, target)
+            if (abs(delta) < COMPASS_DEADBAND_DEG) {
+                return currentHeadingDeg
+            }
+            currentHeadingDeg = normalizeDegrees(
+                currentHeadingDeg + delta * COMPASS_HEADING_SMOOTHING_ALPHA
+            )
             return currentHeadingDeg
         }
     }
